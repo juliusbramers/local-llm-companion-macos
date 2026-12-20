@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use local_llm_core::{Config, ControlRequest, LAUNCH_AGENT_LABEL, TransportMode};
@@ -53,21 +54,38 @@ fn dir_size_bytes(path: &Path) -> u64 {
 }
 
 fn remove_path_if_exists(path: &Path) -> Result<bool> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => {
-            return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
-        }
-    };
+    const MAX_ATTEMPTS: usize = 6;
+    for attempt in 0..MAX_ATTEMPTS {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
+            }
+        };
 
-    if meta.is_dir() && !meta.file_type().is_symlink() {
-        fs::remove_dir_all(path)
-            .with_context(|| format!("failed to remove directory {}", path.display()))?;
-    } else {
-        fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))?;
+        let res = if meta.is_dir() && !meta.file_type().is_symlink() {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+
+        match res {
+            Ok(()) => return Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                // An exiting engine child may flush a final cache file during shutdown.
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to remove {}", path.display()));
+            }
+        }
     }
-    Ok(true)
+    Ok(false)
 }
 
 /// Returns the current executable path only when it looks like a real installed binary
@@ -261,6 +279,19 @@ pub async fn run(ctx: &CommandContext, args: UninstallArgs) -> Result<()> {
         } else {
             service_stopped = true;
         }
+    }
+    if service_stopped {
+        // Give the supervisor and oMLX child a brief window to finish flushing and exit
+        // before removing directories so `remove_dir_all` does not race with shutdown writes.
+        for _ in 0..20 {
+            let sock_gone = !sock.exists();
+            let job_gone = ctx.custom_root || !is_loaded(LAUNCH_AGENT_LABEL).unwrap_or(false);
+            if sock_gone && job_gone {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
     if plist.exists() {
         uninstall_plist(&plist)?;
