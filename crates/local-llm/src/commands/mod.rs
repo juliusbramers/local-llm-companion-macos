@@ -7,6 +7,7 @@ pub mod profile;
 pub mod serve;
 pub mod service;
 pub mod tailscale;
+pub mod uninstall;
 pub mod update;
 
 use anyhow::Result;
@@ -21,6 +22,7 @@ pub struct CommandContext {
     pub paths: AppPaths,
     pub json: bool,
     pub non_interactive: bool,
+    pub custom_root: bool,
 }
 
 impl CommandContext {
@@ -30,6 +32,7 @@ impl CommandContext {
             paths,
             json: cli.json,
             non_interactive: cli.non_interactive,
+            custom_root: cli.root.is_some(),
         })
     }
 
@@ -60,5 +63,6 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::ClientConfig(args) => tailscale::run_client_config(&ctx, args).await,
         Command::Update(args) => update::run_update(&ctx, args).await,
         Command::Rollback(args) => update::run_rollback(&ctx, args).await,
+        Command::Uninstall(args) => uninstall::run(&ctx, args).await,
     }
 }

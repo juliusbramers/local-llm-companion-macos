@@ -40,6 +40,7 @@ local-llm client-config --format hermes # Print ready-to-paste Base URL & client
 
 local-llm update [--check]             # Safe staged updates for CLI, oMLX, and Splash
 local-llm rollback --component omlx    # Instant rollback to previous verified runtime
+local-llm uninstall [--keep-models|--purge-models|--dry-run] # Cleanly remove app, service & optionally models
 ```
 
 ## Development Prerequisites

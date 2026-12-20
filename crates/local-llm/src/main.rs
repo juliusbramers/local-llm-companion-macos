@@ -474,4 +474,79 @@ mod tests {
                 .expect("parse key show");
         dispatch(cli_key_show).await.expect("run key show");
     }
+
+    #[tokio::test]
+    async fn hermetic_uninstall_dry_run_keep_models_and_purge_models() {
+        let root = HermeticRoot::new("uninstall");
+        let root_arg = root.arg();
+        let paths = ui::resolve_app_paths(Some(&root.path)).expect("paths");
+        paths.ensure_dirs().expect("ensure dirs");
+
+        // Populate fake confined data: config, auth, runtime, log, cache, plist, and a model weight.
+        Config::default()
+            .save(&paths.config_file())
+            .expect("save config");
+        let (_, auth) = local_llm_core::generate_api_key();
+        auth.save(&paths.auth_file()).expect("save auth");
+        fs::write(paths.gateway_log(), "log line\n").expect("write log");
+        fs::write(paths.downloads_cache_dir().join("part.bin"), "cache").expect("write cache");
+        fs::create_dir_all(paths.launch_agents_dir()).expect("create launch_agents dir");
+        fs::write(paths.launch_agent_plist(), "<plist/>").expect("write plist");
+        let model_file = paths.models_store_dir().join("qwen4-4bit.safetensors");
+        fs::write(&model_file, vec![0u8; 1024]).expect("write model");
+
+        // 1. --dry-run changes nothing.
+        let cli_dry = Cli::try_parse_from([
+            "local-llm",
+            "--json",
+            "--non-interactive",
+            "--root",
+            &root_arg,
+            "uninstall",
+            "--dry-run",
+            "--purge-models",
+        ])
+        .expect("parse dry-run");
+        dispatch(cli_dry).await.expect("run dry-run");
+        assert!(paths.config_file().exists());
+        assert!(paths.auth_file().exists());
+        assert!(model_file.exists());
+
+        // 2. --keep-models --yes removes app data, keys, logs, caches, plist but keeps models/.
+        let cli_keep = Cli::try_parse_from([
+            "local-llm",
+            "--json",
+            "--non-interactive",
+            "--root",
+            &root_arg,
+            "uninstall",
+            "--keep-models",
+            "--yes",
+        ])
+        .expect("parse keep-models");
+        dispatch(cli_keep).await.expect("run keep-models");
+        assert!(!paths.config_file().exists());
+        assert!(!paths.auth_file().exists());
+        assert!(!paths.launch_agent_plist().exists());
+        assert!(!paths.logs_dir().exists());
+        assert!(!paths.caches_dir().exists());
+        assert!(!paths.runtimes_dir().exists());
+        assert!(model_file.exists(), "models must remain with --keep-models");
+
+        // 3. --purge-models --yes wipes the remaining confined models/ and app_support root cleanly.
+        let cli_purge = Cli::try_parse_from([
+            "local-llm",
+            "--json",
+            "--non-interactive",
+            "--root",
+            &root_arg,
+            "uninstall",
+            "--purge-models",
+            "--yes",
+        ])
+        .expect("parse purge-models");
+        dispatch(cli_purge).await.expect("run purge-models");
+        assert!(!paths.models_dir().exists());
+        assert!(!paths.app_support_dir().exists());
+    }
 }

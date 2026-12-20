@@ -99,6 +99,9 @@ pub enum Command {
 
     /// Roll back a runtime or CLI component to its previous verified version.
     Rollback(RollbackArgs),
+
+    /// Uninstall local-llm, stop its service, and optionally remove downloaded models.
+    Uninstall(UninstallArgs),
 }
 
 #[derive(Debug, Args)]
@@ -442,4 +445,27 @@ pub struct RollbackArgs {
     /// Component to roll back (`omlx`, `splash`, or `cli`).
     #[arg(long, value_enum)]
     pub component: RollbackTarget,
+}
+
+#[derive(Debug, Args)]
+pub struct UninstallArgs {
+    /// Keep downloaded model weights and drafts under the confined `models/` folder.
+    #[arg(long, conflicts_with = "purge_models")]
+    pub keep_models: bool,
+
+    /// Also delete all downloaded model weights and drafts without prompting.
+    #[arg(long, conflicts_with = "keep_models")]
+    pub purge_models: bool,
+
+    /// Preview what would be removed without deleting anything.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Skip the final confirmation prompt.
+    #[arg(long)]
+    pub yes: bool,
+
+    /// Keep the `local-llm` CLI executable itself while removing app data and service.
+    #[arg(long)]
+    pub keep_binary: bool,
 }

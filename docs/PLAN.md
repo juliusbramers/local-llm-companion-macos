@@ -70,6 +70,7 @@ local-llm-companion-macos/
 ### Safe Updates & Rollback
 - `local-llm update [--check] [--component all|cli|omlx|splash]` — Checks for compatible newer versions, downloads & verifies SHA-256 + `codesign`, stages into a new versioned directory, runs an isolated smoke test, and atomically switches the active pointer while keeping the previous version intact.
 - `local-llm rollback [--component cli|omlx|splash]` — Instantly reverts to the previous verified version without touching downloaded model weights or user profiles.
+- `local-llm uninstall [--keep-models|--purge-models|--dry-run|--yes]` — Stops the service, cleans up Tailscale Serve and the LaunchAgent, removes runtimes, API keys, logs, caches, and binary, and asks interactively whether to keep or delete downloaded models in `~/Library/Application Support/local-llm/models/`.
 
 ---
 
