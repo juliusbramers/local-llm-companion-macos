@@ -80,22 +80,39 @@ pub async fn run(ctx: &CommandContext, args: InitArgs) -> Result<()> {
         "qwen36-safe"
     };
 
-    let profile_name = if let Some(p) = args.profile {
-        p
-    } else if interactive {
-        let mut sel = cliclack::select("Choose a starting tuning profile")
-            .initial_value(default_profile_name.to_string());
-        for p in profile_store.list() {
-            sel = sel.item(p.name.clone(), p.name.clone(), p.description);
-        }
-        sel.interact()?
-    } else {
-        default_profile_name.to_string()
-    };
+    let explicit_profile = args.profile.is_some();
+    let explicit_model = args.model.is_some();
 
-    let chosen_profile = profile_store
-        .get(&profile_name)
-        .with_context(|| format!("unknown profile '{profile_name}'"))?;
+    let (active_profile_name, mut base_settings, profile_model_alias) =
+        if let Some(p) = args.profile {
+            let chosen = profile_store
+                .get(&p)
+                .with_context(|| format!("unknown profile '{p}'"))?;
+            (Some(chosen.name), chosen.settings, chosen.model_alias)
+        } else if explicit_model {
+            // When the user explicitly selects a model (e.g. `--model qwen35-9b`) without
+            // specifying `--profile`, start from clean model defaults instead of forcing a
+            // Qwen 4 MoE offload profile onto a non-Qwen-4 or dense model.
+            (None, local_llm_core::ModelSettings::default(), None)
+        } else if interactive {
+            let mut sel = cliclack::select("Choose a starting tuning profile")
+                .initial_value(default_profile_name.to_string());
+            for p in profile_store.list() {
+                sel = sel.item(p.name.clone(), p.name.clone(), p.description);
+            }
+            let picked = sel.interact()?;
+            let chosen = profile_store
+                .get(&picked)
+                .with_context(|| format!("unknown profile '{picked}'"))?;
+            (Some(chosen.name), chosen.settings, chosen.model_alias)
+        } else {
+            let chosen = profile_store
+                .get(default_profile_name)
+                .with_context(|| format!("unknown profile '{default_profile_name}'"))?;
+            (Some(chosen.name), chosen.settings, chosen.model_alias)
+        };
+
+    let _ = explicit_profile;
 
     let model_ref = if let Some(m) = args.model {
         m
@@ -112,10 +129,7 @@ pub async fn run(ctx: &CommandContext, args: InitArgs) -> Result<()> {
             prompt_for_model_ref()?
         }
     } else {
-        chosen_profile
-            .model_alias
-            .clone()
-            .unwrap_or_else(|| recommended.alias.to_string())
+        profile_model_alias.unwrap_or_else(|| recommended.alias.to_string())
     };
 
     // 3. Provision private oMLX v0.8.7 (+ adaptive Splash if selected).
@@ -135,8 +149,9 @@ pub async fn run(ctx: &CommandContext, args: InitArgs) -> Result<()> {
         runtime_state.save(&state_path)?;
     }
 
+    let selected_engine = base_settings.engine;
     let mut splash_version_installed = runtime_state.active_splash_version.clone();
-    if chosen_profile.settings.engine == EngineKind::Splash {
+    if selected_engine == EngineKind::Splash {
         let (variant_name, pinned_splash) = select_splash_runtime(chip_tier);
         if runtime_state.active_splash_version.as_deref() != Some(pinned_splash.version) {
             let (pb, cb) = ui::create_download_progress(
@@ -160,7 +175,7 @@ pub async fn run(ctx: &CommandContext, args: InitArgs) -> Result<()> {
     // 4. Download selected model (+ DFlash2 draft if Splash engine).
     let installed = pull_model_ref(ctx, &model_ref, false).await?;
 
-    if chosen_profile.settings.engine == EngineKind::Splash && installed.has_ple_tensors {
+    if base_settings.engine == EngineKind::Splash && installed.has_ple_tensors {
         let _ = ensure_dflash2_draft(ctx).await?;
     }
 
@@ -171,11 +186,10 @@ pub async fn run(ctx: &CommandContext, args: InitArgs) -> Result<()> {
     // 6. Tailscale transport setup.
     let mut cfg = Config::load_or_default(&ctx.paths.config_file())?;
     cfg.active_model = Some(installed.id.clone());
-    cfg.active_profile = Some(chosen_profile.name.clone());
-    let mut model_settings = chosen_profile.settings.clone();
-    model_settings.trust_remote_code = installed.trust_remote_code;
+    cfg.active_profile = active_profile_name.clone();
+    base_settings.trust_remote_code = installed.trust_remote_code;
     cfg.model_settings
-        .insert(installed.id.clone(), model_settings);
+        .insert(installed.id.clone(), base_settings);
 
     let chosen_transport = if args.skip_tailscale {
         TransportMode::LocalOnly
@@ -295,8 +309,8 @@ pub async fn run(ctx: &CommandContext, args: InitArgs) -> Result<()> {
     if ctx.json {
         return ui::print_json(&InitOutput {
             model_id: installed.id,
-            profile: chosen_profile.name,
-            engine: chosen_profile.settings.engine,
+            profile: active_profile_name.unwrap_or_else(|| "default".to_string()),
+            engine: selected_engine,
             transport: cfg.transport,
             base_url,
             key_id: auth_store.key_id,

@@ -179,6 +179,12 @@ pub fn render_global_settings(
         KvScheme::Affine8 | KvScheme::Affine4 | KvScheme::Turboquant | KvScheme::Int8 => "int8",
     };
 
+    let hot_cache_max_size = if settings.hot_cache_mb > 0 {
+        format!("{}MB", settings.hot_cache_mb)
+    } else {
+        "0".to_string()
+    };
+
     json!({
         "version": "1.0",
         "server": {
@@ -192,13 +198,13 @@ pub fn render_global_settings(
         "memory": {
             "prefill_memory_guard": prefill_memory_guard,
             "memory_guard_tier": settings.memory_guard.as_str(),
-            "memory_guard_custom_ceiling_gb": settings.memory_guard_gb,
+            "memory_guard_custom_ceiling_gb": settings.memory_guard_gb.unwrap_or(0.0),
         },
         "scheduler": {
             "max_concurrent_requests": config.max_concurrent_requests,
         },
         "cache": {
-            "hot_cache_max_size": settings.hot_cache_mb,
+            "hot_cache_max_size": hot_cache_max_size,
             "enabled": settings.hot_cache_mb > 0,
         },
         "auth": {
@@ -243,16 +249,17 @@ pub fn render_model_settings(
     let moe_expert_offload_enabled = settings.expert_residency_pct.is_some_and(|pct| pct < 100);
     let moe_expert_offload_resident_fraction = settings
         .expert_residency_pct
-        .map(|pct| f64::from(pct) / 100.0);
+        .map(|pct| f64::from(pct) / 100.0)
+        .unwrap_or(0.25);
 
     let (turboquant_kv_enabled, turboquant_kv_scheme, turboquant_kv_bits) = match settings.kv_scheme
     {
         KvScheme::Affine8 => (true, "affine8", 8u32),
         KvScheme::Affine4 => (true, "affine4", 4u32),
         KvScheme::Turboquant => (true, "turboquant", 4u32),
-        KvScheme::Int8 => (true, "int8", 8u32),
-        KvScheme::Nvfp4 => (true, "nvfp4", 4u32),
-        KvScheme::Bf16 => (false, "bf16", 16u32),
+        // Splash-only or uncompressed schemes must still emit valid native TurboQuant fields
+        // because oMLX v0.8.7 validates `turboquant_kv_scheme` even when disabled.
+        KvScheme::Int8 | KvScheme::Nvfp4 | KvScheme::Bf16 => (false, "turboquant", 4u32),
     };
 
     let enable_thinking = matches!(settings.thinking, ThinkingMode::Auto);
@@ -567,7 +574,7 @@ mod tests {
         assert_eq!(rendered["memory"]["memory_guard_tier"], "balanced");
         assert_eq!(rendered["memory"]["memory_guard_custom_ceiling_gb"], 22.5);
         assert_eq!(rendered["scheduler"]["max_concurrent_requests"], 1);
-        assert_eq!(rendered["cache"]["hot_cache_max_size"], 1024);
+        assert_eq!(rendered["cache"]["hot_cache_max_size"], "1024MB");
         assert_eq!(rendered["cache"]["enabled"], true);
         assert_eq!(rendered["auth"]["api_key"], "adm-k");
         assert_eq!(rendered["auth"]["secret_key"], "sec-k");
