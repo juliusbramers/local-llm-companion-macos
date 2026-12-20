@@ -1,0 +1,1234 @@
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, State};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, RETRY_AFTER};
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use futures_util::Stream;
+use local_llm_macos::SleepAssertion;
+use serde_json::{Map, Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::time::Sleep;
+use tracing::{debug, info, warn};
+
+use crate::error::{ServiceError, ServiceResult};
+use crate::gateway::auth::ActiveKeyState;
+
+const HOP_BY_HOP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+];
+
+const RETRY_AFTER_SECS: &str = "5";
+
+/// Dynamic gateway proxy configuration, swappable at runtime on model switches.
+#[derive(Debug, Clone)]
+pub struct GatewayConfig {
+    pub upstream_base_url: String,
+    pub internal_inference_key: String,
+    pub active_model_id: String,
+    pub context_length: u32,
+    pub max_tokens: u32,
+    pub is_qwen4: bool,
+    pub thinking_enabled: bool,
+    pub max_concurrent_requests: usize,
+    pub max_queued_requests: usize,
+    pub prefill_timeout_secs: u64,
+    pub stream_idle_timeout_secs: u64,
+    pub prevent_sleep: bool,
+}
+
+/// Shared runtime state for the OpenAI-compatible HTTP gateway.
+pub struct GatewayState {
+    auth: ActiveKeyState,
+    config: Arc<RwLock<GatewayConfig>>,
+    client: reqwest::Client,
+    semaphore: Arc<Semaphore>,
+    active_requests: Arc<AtomicUsize>,
+    queued_requests: Arc<AtomicUsize>,
+    admitting: AtomicBool,
+}
+
+impl GatewayState {
+    /// Builds a new [`GatewayState`] with a loopback-optimized [`reqwest::Client`].
+    ///
+    /// The HTTP client disables system proxies and redirects, uses a short 5s
+    /// connect timeout, and intentionally sets NO global request timeout so
+    /// long-running SSE streams are never prematurely terminated.
+    pub fn new(auth: ActiveKeyState, config: GatewayConfig) -> ServiceResult<Self> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|err| ServiceError::Gateway(format!("failed to build HTTP client: {err}")))?;
+
+        let permits = config.max_concurrent_requests.max(1);
+        Ok(Self {
+            auth,
+            config: Arc::new(RwLock::new(config)),
+            client,
+            semaphore: Arc::new(Semaphore::new(permits)),
+            active_requests: Arc::new(AtomicUsize::new(0)),
+            queued_requests: Arc::new(AtomicUsize::new(0)),
+            admitting: AtomicBool::new(true),
+        })
+    }
+
+    pub fn auth(&self) -> &ActiveKeyState {
+        &self.auth
+    }
+
+    pub fn config_snapshot(&self) -> ServiceResult<GatewayConfig> {
+        let guard = self
+            .config
+            .read()
+            .map_err(|_| ServiceError::Gateway("gateway config lock poisoned".to_string()))?;
+        Ok(guard.clone())
+    }
+
+    pub fn update_config(&self, next: GatewayConfig) -> ServiceResult<()> {
+        let mut guard = self
+            .config
+            .write()
+            .map_err(|_| ServiceError::Gateway("gateway config lock poisoned".to_string()))?;
+        *guard = next;
+        Ok(())
+    }
+
+    pub fn set_admitting(&self, admitting: bool) {
+        self.admitting.store(admitting, Ordering::SeqCst);
+    }
+
+    pub fn is_admitting(&self) -> bool {
+        self.admitting.load(Ordering::SeqCst)
+    }
+
+    pub fn active_requests(&self) -> usize {
+        self.active_requests.load(Ordering::SeqCst)
+    }
+
+    pub fn queued_requests(&self) -> usize {
+        self.queued_requests.load(Ordering::SeqCst)
+    }
+}
+
+/// Normalizes OpenAI-style `reasoning_effort` values to Qwen 4's strict template enum.
+///
+/// Mapping (case-insensitive):
+/// - `"none" | "minimal" | "off"` -> `Some("off")`
+/// - `"low"` -> `Some("low")`
+/// - `"medium" | "high"` -> `Some("high")`
+/// - `"xhigh" | "max" | "ultra"` -> `Some("xhigh")`
+/// - anything else -> `None`
+pub fn normalize_qwen4_reasoning_effort(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "minimal" | "off" => Some("off"),
+        "low" => Some("low"),
+        "medium" | "high" => Some("high"),
+        "xhigh" | "max" | "ultra" => Some("xhigh"),
+        _ => None,
+    }
+}
+
+/// Rewrites a `/v1/chat/completions` JSON request body according to active model
+/// safety caps and Qwen 4 thinking/reasoning-effort rules.
+///
+/// - Caps `max_tokens` (and folds `max_completion_tokens`) to `cfg.max_tokens`,
+///   filling `cfg.max_tokens` when omitted.
+/// - For Qwen 4 with `thinking_enabled`: validates and normalizes top-level
+///   `reasoning_effort` into `chat_template_kwargs.reasoning_effort` and removes
+///   the top-level key.
+/// - For Qwen 4 with `thinking_enabled == false`: strips top-level `reasoning_effort`.
+/// - Preserves all other fields intact (`tools`, `stream_options`, `response_format`, etc.).
+pub fn rewrite_chat_request(
+    body: &[u8],
+    cfg: &GatewayConfig,
+) -> Result<Vec<u8>, (StatusCode, Json<Value>)> {
+    let mut value: Value = serde_json::from_slice(body).map_err(|err| {
+        openai_error(
+            StatusCode::BAD_REQUEST,
+            &format!("invalid JSON request body: {err}"),
+            "invalid_request_error",
+            None,
+            Some("invalid_json"),
+        )
+    })?;
+
+    let Some(obj) = value.as_object_mut() else {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "request body must be a JSON object",
+            "invalid_request_error",
+            None,
+            Some("invalid_request_body"),
+        ));
+    };
+
+    let cap = u64::from(cfg.max_tokens);
+    let mut requested_max: Option<u64> = None;
+
+    if let Some(raw_mct) = obj.remove("max_completion_tokens")
+        && !raw_mct.is_null()
+    {
+        let parsed = parse_positive_u64(&raw_mct, "max_completion_tokens")?;
+        requested_max = Some(parsed);
+    }
+
+    if let Some(raw_mt) = obj.get("max_tokens")
+        && !raw_mt.is_null()
+    {
+        let parsed = parse_positive_u64(raw_mt, "max_tokens")?;
+        requested_max = Some(match requested_max {
+            Some(existing) => existing.min(parsed),
+            None => parsed,
+        });
+    }
+
+    let effective_max = requested_max.map_or(cap, |v| v.min(cap));
+    obj.insert("max_tokens".to_string(), Value::from(effective_max));
+
+    if cfg.is_qwen4 {
+        if cfg.thinking_enabled {
+            if let Some(raw_effort) = obj.remove("reasoning_effort")
+                && !raw_effort.is_null()
+            {
+                let effort_str = raw_effort.as_str().ok_or_else(|| {
+                    openai_error(
+                        StatusCode::BAD_REQUEST,
+                        "reasoning_effort must be a string",
+                        "invalid_request_error",
+                        Some("reasoning_effort"),
+                        Some("invalid_reasoning_effort"),
+                    )
+                })?;
+
+                let normalized = normalize_qwen4_reasoning_effort(effort_str).ok_or_else(|| {
+                    openai_error(
+                        StatusCode::BAD_REQUEST,
+                        &format!(
+                            "unsupported reasoning_effort '{effort_str}' (expected one of: none, minimal, off, low, medium, high, xhigh, max, ultra)"
+                        ),
+                        "invalid_request_error",
+                        Some("reasoning_effort"),
+                        Some("invalid_reasoning_effort"),
+                    )
+                })?;
+
+                let kwargs_entry = obj
+                    .entry("chat_template_kwargs".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+
+                let Some(kwargs_obj) = kwargs_entry.as_object_mut() else {
+                    return Err(openai_error(
+                        StatusCode::BAD_REQUEST,
+                        "chat_template_kwargs must be a JSON object",
+                        "invalid_request_error",
+                        Some("chat_template_kwargs"),
+                        Some("invalid_chat_template_kwargs"),
+                    ));
+                };
+
+                kwargs_obj.insert(
+                    "reasoning_effort".to_string(),
+                    Value::String(normalized.to_string()),
+                );
+            }
+        } else {
+            obj.remove("reasoning_effort");
+        }
+    }
+
+    serde_json::to_vec(&value).map_err(|err| {
+        openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("failed to serialize rewritten request: {err}"),
+            "server_error",
+            None,
+            Some("serialization_error"),
+        )
+    })
+}
+
+fn parse_positive_u64(val: &Value, param: &str) -> Result<u64, (StatusCode, Json<Value>)> {
+    match val.as_u64() {
+        Some(n) if n > 0 => Ok(n),
+        _ => Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            &format!("{param} must be a positive integer"),
+            "invalid_request_error",
+            Some(param),
+            Some("invalid_parameter"),
+        )),
+    }
+}
+
+/// Builds the Axum router enforcing the strict OpenAI gateway allowlist.
+pub fn build_gateway_router(state: Arc<GatewayState>) -> Router {
+    Router::new()
+        .route("/health", get(health_handler))
+        .route("/v1/models", get(list_models_handler))
+        .route("/v1/models/{id}", get(get_model_handler))
+        .route("/v1/chat/completions", post(chat_completions_handler))
+        .route("/v1/responses", post(responses_handler))
+        .route("/v1/embeddings", post(embeddings_handler))
+        .fallback(fallback_handler)
+        .with_state(state)
+}
+
+async fn health_handler() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+async fn list_models_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Response {
+    let started = Instant::now();
+    let Some(key_id) = authenticate(&state, &headers) else {
+        log_request("/v1/models", StatusCode::UNAUTHORIZED, None, started);
+        return unauthorized_response();
+    };
+
+    let cfg = match state.config_snapshot() {
+        Ok(c) => c,
+        Err(err) => {
+            log_request(
+                "/v1/models",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(&key_id),
+                started,
+            );
+            return openai_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &err.to_string(),
+                "server_error",
+                None,
+                Some("internal_error"),
+            );
+        }
+    };
+
+    let data = if cfg.active_model_id.is_empty() {
+        Vec::new()
+    } else {
+        vec![model_object(&cfg)]
+    };
+
+    log_request("/v1/models", StatusCode::OK, Some(&key_id), started);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "object": "list",
+            "data": data,
+        })),
+    )
+        .into_response()
+}
+
+async fn get_model_handler(
+    State(state): State<Arc<GatewayState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let started = Instant::now();
+    let Some(key_id) = authenticate(&state, &headers) else {
+        log_request("/v1/models/{id}", StatusCode::UNAUTHORIZED, None, started);
+        return unauthorized_response();
+    };
+
+    let cfg = match state.config_snapshot() {
+        Ok(c) => c,
+        Err(err) => {
+            log_request(
+                "/v1/models/{id}",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(&key_id),
+                started,
+            );
+            return openai_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &err.to_string(),
+                "server_error",
+                None,
+                Some("internal_error"),
+            );
+        }
+    };
+
+    if !cfg.active_model_id.is_empty() && id == cfg.active_model_id {
+        log_request("/v1/models/{id}", StatusCode::OK, Some(&key_id), started);
+        (StatusCode::OK, Json(model_object(&cfg))).into_response()
+    } else {
+        log_request(
+            "/v1/models/{id}",
+            StatusCode::NOT_FOUND,
+            Some(&key_id),
+            started,
+        );
+        openai_error_response(
+            StatusCode::NOT_FOUND,
+            &format!("model '{id}' not found"),
+            "invalid_request_error",
+            Some("model"),
+            Some("model_not_found"),
+        )
+    }
+}
+
+async fn chat_completions_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy_inference_request(state, headers, body, "/v1/chat/completions", true).await
+}
+
+async fn responses_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy_inference_request(state, headers, body, "/v1/responses", false).await
+}
+
+async fn embeddings_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy_inference_request(state, headers, body, "/v1/embeddings", false).await
+}
+
+async fn fallback_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let started = Instant::now();
+    let route = uri.path();
+    let Some(key_id) = authenticate(&state, &headers) else {
+        log_request(route, StatusCode::UNAUTHORIZED, None, started);
+        return unauthorized_response();
+    };
+
+    log_request(route, StatusCode::NOT_FOUND, Some(&key_id), started);
+    openai_error_response(
+        StatusCode::NOT_FOUND,
+        &format!("unknown endpoint '{route}'"),
+        "invalid_request_error",
+        None,
+        Some("not_found"),
+    )
+}
+
+async fn proxy_inference_request(
+    state: Arc<GatewayState>,
+    headers: HeaderMap,
+    body: Bytes,
+    route: &'static str,
+    apply_chat_rewrite: bool,
+) -> Response {
+    let started = Instant::now();
+    let Some(key_id) = authenticate(&state, &headers) else {
+        log_request(route, StatusCode::UNAUTHORIZED, None, started);
+        return unauthorized_response();
+    };
+
+    if !state.is_admitting() {
+        log_request(
+            route,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(&key_id),
+            started,
+        );
+        return service_unavailable_response("service is starting or draining");
+    }
+
+    let cfg = match state.config_snapshot() {
+        Ok(c) => c,
+        Err(err) => {
+            log_request(
+                route,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(&key_id),
+                started,
+            );
+            return openai_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &err.to_string(),
+                "server_error",
+                None,
+                Some("internal_error"),
+            );
+        }
+    };
+
+    let outbound_body: Vec<u8> = if apply_chat_rewrite {
+        match rewrite_chat_request(&body, &cfg) {
+            Ok(rewritten) => rewritten,
+            Err((status, payload)) => {
+                log_request(route, status, Some(&key_id), started);
+                return (status, payload).into_response();
+            }
+        }
+    } else {
+        body.to_vec()
+    };
+
+    let active_guard = match acquire_concurrency_slot(&state, &cfg).await {
+        Ok(guard) => guard,
+        Err(resp) => {
+            log_request(route, resp.status(), Some(&key_id), started);
+            return resp;
+        }
+    };
+
+    // Re-check admitting after waiting in the queue.
+    if !state.is_admitting() {
+        drop(active_guard);
+        log_request(
+            route,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(&key_id),
+            started,
+        );
+        return service_unavailable_response("service is draining");
+    }
+
+    let upstream_url = format!("{}{}", cfg.upstream_base_url.trim_end_matches('/'), route);
+    let mut req_builder = state.client.post(&upstream_url);
+
+    // Forward safe client headers while stripping hop-by-hop and auth headers.
+    for (name, value) in &headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if lower == "authorization"
+            || lower == "host"
+            || lower == "content-length"
+            || is_hop_by_hop(&lower)
+        {
+            continue;
+        }
+        req_builder = req_builder.header(name, value);
+    }
+
+    if !headers.contains_key(CONTENT_TYPE) {
+        req_builder = req_builder.header(CONTENT_TYPE, "application/json");
+    }
+
+    if !cfg.internal_inference_key.is_empty() {
+        req_builder = req_builder.header(
+            AUTHORIZATION,
+            format!("Bearer {}", cfg.internal_inference_key),
+        );
+    }
+
+    let prefill_budget = Duration::from_secs(cfg.prefill_timeout_secs.max(1));
+    let send_result =
+        tokio::time::timeout(prefill_budget, req_builder.body(outbound_body).send()).await;
+
+    let upstream_resp = match send_result {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => {
+            warn!(route, error = %err, "upstream inference request failed");
+            log_request(route, StatusCode::BAD_GATEWAY, Some(&key_id), started);
+            return openai_error_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream inference engine unavailable",
+                "server_error",
+                None,
+                Some("upstream_unavailable"),
+            );
+        }
+        Err(_) => {
+            warn!(
+                route,
+                timeout_secs = cfg.prefill_timeout_secs,
+                "upstream response header deadline exceeded"
+            );
+            log_request(route, StatusCode::GATEWAY_TIMEOUT, Some(&key_id), started);
+            return openai_error_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream inference engine timed out before responding",
+                "server_error",
+                None,
+                Some("prefill_timeout"),
+            );
+        }
+    };
+
+    let status = upstream_resp.status();
+    let mut response_headers = HeaderMap::new();
+    for (name, value) in upstream_resp.headers() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_hop_by_hop(&lower) || lower == "content-length" {
+            continue;
+        }
+        if let Ok(header_name) = HeaderName::from_bytes(name.as_str().as_bytes())
+            && let Ok(header_val) = HeaderValue::from_bytes(value.as_bytes())
+        {
+            response_headers.append(header_name, header_val);
+        }
+    }
+
+    let idle_timeout = Duration::from_secs(cfg.stream_idle_timeout_secs.max(1));
+    let stream = IdleTimeoutStream::new(upstream_resp.bytes_stream(), idle_timeout, active_guard);
+
+    log_request(route, status, Some(&key_id), started);
+
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = status;
+    *response.headers_mut() = response_headers;
+    response
+}
+
+fn authenticate(state: &GatewayState, headers: &HeaderMap) -> Option<String> {
+    let header_val = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok());
+    state.auth().verify_header(header_val)
+}
+
+fn model_object(cfg: &GatewayConfig) -> Value {
+    json!({
+        "id": cfg.active_model_id,
+        "object": "model",
+        "created": 0,
+        "owned_by": "local-llm",
+        "context_length": cfg.context_length,
+        "max_output_tokens": cfg.max_tokens,
+    })
+}
+
+fn is_hop_by_hop(header_lower: &str) -> bool {
+    HOP_BY_HOP_HEADERS.contains(&header_lower)
+}
+
+fn log_request(route: &str, status: StatusCode, key_id: Option<&str>, started: Instant) {
+    let latency_ms = started.elapsed().as_millis() as u64;
+    info!(
+        route = route,
+        status = status.as_u16(),
+        key_id = key_id.unwrap_or("anonymous"),
+        latency_ms = latency_ms,
+        "gateway request"
+    );
+}
+
+fn openai_error(
+    status: StatusCode,
+    message: &str,
+    err_type: &str,
+    param: Option<&str>,
+    code: Option<&str>,
+) -> (StatusCode, Json<Value>) {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "message": message,
+                "type": err_type,
+                "param": param,
+                "code": code,
+            }
+        })),
+    )
+}
+
+fn openai_error_response(
+    status: StatusCode,
+    message: &str,
+    err_type: &str,
+    param: Option<&str>,
+    code: Option<&str>,
+) -> Response {
+    openai_error(status, message, err_type, param, code).into_response()
+}
+
+fn unauthorized_response() -> Response {
+    let mut resp = openai_error_response(
+        StatusCode::UNAUTHORIZED,
+        "invalid or missing API key",
+        "authentication_error",
+        None,
+        Some("invalid_api_key"),
+    );
+    resp.headers_mut().insert(
+        HeaderName::from_static("www-authenticate"),
+        HeaderValue::from_static("Bearer"),
+    );
+    resp
+}
+
+fn rate_limited_response() -> Response {
+    let mut resp = openai_error_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        "inference concurrency queue is full; retry shortly",
+        "rate_limit_error",
+        None,
+        Some("server_busy"),
+    );
+    resp.headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static(RETRY_AFTER_SECS));
+    resp
+}
+
+fn service_unavailable_response(message: &str) -> Response {
+    let mut resp = openai_error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        message,
+        "server_error",
+        None,
+        Some("service_unavailable"),
+    );
+    resp.headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static(RETRY_AFTER_SECS));
+    resp
+}
+
+struct QueueGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for QueueGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct ActiveRequestGuard {
+    _permit: OwnedSemaphorePermit,
+    counter: Arc<AtomicUsize>,
+    _sleep_assertion: Option<SleepAssertion>,
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+async fn acquire_concurrency_slot(
+    state: &GatewayState,
+    cfg: &GatewayConfig,
+) -> Result<ActiveRequestGuard, Response> {
+    let permit = match state.semaphore.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(TryAcquireError::NoPermits) => {
+            let max_queued = cfg.max_queued_requests;
+            if max_queued == 0 {
+                return Err(rate_limited_response());
+            }
+
+            let reserved = loop {
+                let current = state.queued_requests.load(Ordering::SeqCst);
+                if current >= max_queued {
+                    break false;
+                }
+                if state
+                    .queued_requests
+                    .compare_exchange_weak(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    break true;
+                }
+            };
+
+            if !reserved {
+                return Err(rate_limited_response());
+            }
+
+            let _queue_guard = QueueGuard {
+                counter: Arc::clone(&state.queued_requests),
+            };
+
+            state
+                .semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| service_unavailable_response("gateway concurrency limiter closed"))?
+        }
+        Err(TryAcquireError::Closed) => {
+            return Err(service_unavailable_response(
+                "gateway concurrency limiter closed",
+            ));
+        }
+    };
+
+    state.active_requests.fetch_add(1, Ordering::SeqCst);
+
+    let sleep_assertion = if cfg.prevent_sleep {
+        match SleepAssertion::acquire("local-llm active inference") {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                debug!(error = %err, "unable to acquire IOKit sleep assertion; continuing");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok(ActiveRequestGuard {
+        _permit: permit,
+        counter: Arc::clone(&state.active_requests),
+        _sleep_assertion: sleep_assertion,
+    })
+}
+
+/// Wraps an upstream `reqwest` byte stream with a per-chunk idle timeout and
+/// RAII request guard. Dropping this stream (e.g., when a downstream client
+/// disconnects) immediately drops the upstream stream and releases the active
+/// concurrency slot and sleep assertion.
+struct IdleTimeoutStream<S> {
+    inner: Pin<Box<S>>,
+    idle_timeout: Duration,
+    sleep: Pin<Box<Sleep>>,
+    _guard: ActiveRequestGuard,
+}
+
+impl<S> IdleTimeoutStream<S> {
+    fn new(inner: S, idle_timeout: Duration, guard: ActiveRequestGuard) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            idle_timeout,
+            sleep: Box::pin(tokio::time::sleep(idle_timeout)),
+            _guard: guard,
+        }
+    }
+}
+
+impl<S> Stream for IdleTimeoutStream<S>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+{
+    type Item = Result<Bytes, io::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match this.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                this.sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + this.idle_timeout);
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(io::Error::other(err)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => {
+                if this.sleep.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Some(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "upstream stream idle timeout exceeded",
+                    ))))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::any;
+    use futures_util::StreamExt;
+    use local_llm_core::generate_api_key;
+    use tokio::net::TcpListener;
+    use tokio::sync::{Notify, mpsc};
+
+    fn test_gateway_config(upstream_url: String) -> GatewayConfig {
+        GatewayConfig {
+            upstream_base_url: upstream_url,
+            internal_inference_key: "internal-secret".to_string(),
+            active_model_id: "qwen4-35b-a3b".to_string(),
+            context_length: 65_536,
+            max_tokens: 4_096,
+            is_qwen4: true,
+            thinking_enabled: true,
+            max_concurrent_requests: 1,
+            max_queued_requests: 1,
+            prefill_timeout_secs: 30,
+            stream_idle_timeout_secs: 30,
+            prevent_sleep: false,
+        }
+    }
+
+    async fn spawn_router(router: Router) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn qwen4_reasoning_effort_mapping() {
+        assert_eq!(normalize_qwen4_reasoning_effort("none"), Some("off"));
+        assert_eq!(normalize_qwen4_reasoning_effort("minimal"), Some("off"));
+        assert_eq!(normalize_qwen4_reasoning_effort("OFF"), Some("off"));
+        assert_eq!(normalize_qwen4_reasoning_effort("low"), Some("low"));
+        assert_eq!(normalize_qwen4_reasoning_effort("medium"), Some("high"));
+        assert_eq!(normalize_qwen4_reasoning_effort("HIGH"), Some("high"));
+        assert_eq!(normalize_qwen4_reasoning_effort("xhigh"), Some("xhigh"));
+        assert_eq!(normalize_qwen4_reasoning_effort("max"), Some("xhigh"));
+        assert_eq!(normalize_qwen4_reasoning_effort("ultra"), Some("xhigh"));
+        assert_eq!(normalize_qwen4_reasoning_effort("turbo"), None);
+    }
+
+    #[test]
+    fn rewrite_chat_request_normalizes_reasoning_and_caps_max_tokens() {
+        let cfg = test_gateway_config("http://127.0.0.1:8788".to_string());
+
+        let input = serde_json::to_vec(&json!({
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "medium",
+            "max_completion_tokens": 99999,
+            "tools": [{"type": "function", "function": {"name": "ping"}}],
+            "stream_options": {"include_usage": true}
+        }))
+        .expect("serialize");
+
+        let out = rewrite_chat_request(&input, &cfg).expect("rewrite");
+        let parsed: Value = serde_json::from_slice(&out).expect("parse");
+
+        assert_eq!(parsed["max_tokens"], 4096);
+        assert!(parsed.get("max_completion_tokens").is_none());
+        assert!(parsed.get("reasoning_effort").is_none());
+        assert_eq!(parsed["chat_template_kwargs"]["reasoning_effort"], "high");
+        assert_eq!(parsed["stream_options"]["include_usage"], true);
+        assert_eq!(parsed["tools"][0]["function"]["name"], "ping");
+
+        // Invalid reasoning_effort returns HTTP 400.
+        let bad_input = serde_json::to_vec(&json!({
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "invalid-tier"
+        }))
+        .expect("serialize bad");
+        let err = rewrite_chat_request(&bad_input, &cfg).expect_err("should fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err.1.0["error"]["param"], "reasoning_effort");
+
+        // When thinking_enabled == false, reasoning_effort is stripped.
+        let mut no_think_cfg = cfg.clone();
+        no_think_cfg.thinking_enabled = false;
+        let stripped_input = serde_json::to_vec(&json!({
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "medium"
+        }))
+        .expect("serialize");
+        let stripped = rewrite_chat_request(&stripped_input, &no_think_cfg).expect("rewrite");
+        let stripped_val: Value = serde_json::from_slice(&stripped).expect("parse");
+        assert!(stripped_val.get("reasoning_effort").is_none());
+        assert!(stripped_val.get("chat_template_kwargs").is_none());
+        assert_eq!(stripped_val["max_tokens"], 4096);
+    }
+
+    #[tokio::test]
+    async fn auth_rejection_hot_reload_and_admin_isolation() {
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let upstream_hits_clone = Arc::clone(&upstream_hits);
+
+        let upstream = Router::new().fallback(any(move || {
+            let hits = Arc::clone(&upstream_hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        }));
+        let upstream_url = spawn_router(upstream).await;
+
+        let (raw1, store1) = generate_api_key();
+        let (raw2, store2) = generate_api_key();
+        let auth = ActiveKeyState::from_store(Some(&store1)).expect("auth");
+        let state = Arc::new(
+            GatewayState::new(auth, test_gateway_config(upstream_url)).expect("gateway state"),
+        );
+        let gateway_url = spawn_router(build_gateway_router(Arc::clone(&state))).await;
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        // /health is unauthenticated.
+        let health = client
+            .get(format!("{gateway_url}/health"))
+            .send()
+            .await
+            .expect("health");
+        assert_eq!(health.status(), StatusCode::OK);
+
+        // /v1/models rejects missing and wrong keys.
+        let unauth = client
+            .get(format!("{gateway_url}/v1/models"))
+            .send()
+            .await
+            .expect("unauth");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // /v1/models accepts key 1.
+        let ok = client
+            .get(format!("{gateway_url}/v1/models"))
+            .header(AUTHORIZATION, format!("Bearer {raw1}"))
+            .send()
+            .await
+            .expect("ok");
+        assert_eq!(ok.status(), StatusCode::OK);
+        let models_json: Value = ok.json().await.expect("json");
+        assert_eq!(models_json["data"][0]["id"], "qwen4-35b-a3b");
+        assert_eq!(models_json["data"][0]["context_length"], 65_536);
+        assert_eq!(models_json["data"][0]["max_output_tokens"], 4_096);
+
+        // /admin/settings returns 401 without auth and 404 with valid auth, never hitting upstream.
+        let admin_unauth = client
+            .get(format!("{gateway_url}/admin/settings"))
+            .send()
+            .await
+            .expect("admin unauth");
+        assert_eq!(admin_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let admin_auth = client
+            .get(format!("{gateway_url}/admin/settings"))
+            .header(AUTHORIZATION, format!("Bearer {raw1}"))
+            .send()
+            .await
+            .expect("admin auth");
+        assert_eq!(admin_auth.status(), StatusCode::NOT_FOUND);
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+
+        // Hot-reload key 2 -> key 1 immediately fails, key 2 succeeds.
+        state
+            .auth()
+            .reload_from_store(Some(&store2))
+            .expect("reload");
+
+        let old_key = client
+            .get(format!("{gateway_url}/v1/models"))
+            .header(AUTHORIZATION, format!("Bearer {raw1}"))
+            .send()
+            .await
+            .expect("old key");
+        assert_eq!(old_key.status(), StatusCode::UNAUTHORIZED);
+
+        let new_key = client
+            .get(format!("{gateway_url}/v1/models"))
+            .header(AUTHORIZATION, format!("Bearer {raw2}"))
+            .send()
+            .await
+            .expect("new key");
+        assert_eq!(new_key.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn streaming_sse_delivers_incrementally_and_cancels_upstream_on_drop() {
+        let upstream_cancelled = Arc::new(Notify::new());
+        let cancel_signal = Arc::clone(&upstream_cancelled);
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, io::Error>>(4);
+        let chunk_rx = Arc::new(tokio::sync::Mutex::new(Some(chunk_rx)));
+
+        struct DropNotifierStream {
+            rx: mpsc::Receiver<Result<Bytes, io::Error>>,
+            on_drop: Arc<Notify>,
+        }
+
+        impl Drop for DropNotifierStream {
+            fn drop(&mut self) {
+                self.on_drop.notify_one();
+            }
+        }
+
+        impl Stream for DropNotifierStream {
+            type Item = Result<Bytes, io::Error>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                self.rx.poll_recv(cx)
+            }
+        }
+
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let rx_slot = Arc::clone(&chunk_rx);
+                let notify = Arc::clone(&cancel_signal);
+                async move {
+                    assert_eq!(
+                        headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()),
+                        Some("Bearer internal-secret")
+                    );
+                    let rx = rx_slot.lock().await.take().expect("single stream request");
+                    let stream = DropNotifierStream {
+                        rx,
+                        on_drop: notify,
+                    };
+                    let mut resp = Response::new(Body::from_stream(stream));
+                    resp.headers_mut()
+                        .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+                    resp
+                }
+            }),
+        );
+        let upstream_url = spawn_router(upstream).await;
+
+        let (raw_key, store) = generate_api_key();
+        let auth = ActiveKeyState::from_store(Some(&store)).expect("auth");
+        let state =
+            Arc::new(GatewayState::new(auth, test_gateway_config(upstream_url)).expect("state"));
+        let gateway_url = spawn_router(build_gateway_router(Arc::clone(&state))).await;
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        // Send first chunk before response completes to verify incremental delivery.
+        chunk_tx
+            .send(Ok(Bytes::from_static(b"data: {\"delta\":\"hello\"}\n\n")))
+            .await
+            .expect("send chunk 1");
+
+        let resp = client
+            .post(format!("{gateway_url}/v1/chat/completions"))
+            .header(AUTHORIZATION, format!("Bearer {raw_key}"))
+            .json(&json!({
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true
+            }))
+            .send()
+            .await
+            .expect("send");
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/event-stream")
+        );
+
+        let mut body_stream = resp.bytes_stream();
+        let first = tokio::time::timeout(Duration::from_secs(5), body_stream.next())
+            .await
+            .expect("first chunk arrived without buffering")
+            .expect("some")
+            .expect("ok");
+        assert!(std::str::from_utf8(&first).expect("utf8").contains("hello"));
+
+        // Drop the client response stream early and verify upstream stream is cancelled.
+        drop(body_stream);
+        // Send another chunk to prompt hyper to notice the closed downstream socket if needed.
+        let _ = chunk_tx
+            .send(Ok(Bytes::from_static(b"data: {\"delta\":\"world\"}\n\n")))
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), upstream_cancelled.notified())
+            .await
+            .expect("upstream stream should be dropped on client cancel");
+    }
+
+    #[tokio::test]
+    async fn concurrency_limit_returns_429_with_retry_after() {
+        let release = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+
+        let release_clone = Arc::clone(&release);
+        let entered_clone = Arc::clone(&entered);
+
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let rel = Arc::clone(&release_clone);
+                let ent = Arc::clone(&entered_clone);
+                async move {
+                    ent.notify_one();
+                    rel.notified().await;
+                    Json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                }
+            }),
+        );
+        let upstream_url = spawn_router(upstream).await;
+
+        let (raw_key, store) = generate_api_key();
+        let auth = ActiveKeyState::from_store(Some(&store)).expect("auth");
+        let mut cfg = test_gateway_config(upstream_url);
+        cfg.max_concurrent_requests = 1;
+        cfg.max_queued_requests = 0; // Immediate 429 when 1 active request is in flight.
+
+        let state = Arc::new(GatewayState::new(auth, cfg).expect("state"));
+        let gateway_url = spawn_router(build_gateway_router(Arc::clone(&state))).await;
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        let req1_client = client.clone();
+        let req1_url = format!("{gateway_url}/v1/chat/completions");
+        let req1_key = raw_key.clone();
+        let handle1 = tokio::spawn(async move {
+            req1_client
+                .post(req1_url)
+                .header(AUTHORIZATION, format!("Bearer {req1_key}"))
+                .json(&json!({
+                    "model": "qwen4-35b-a3b",
+                    "messages": [{"role": "user", "content": "1"}]
+                }))
+                .send()
+                .await
+                .expect("req1")
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("first request did not reach upstream");
+
+        let resp2 = client
+            .post(format!("{gateway_url}/v1/chat/completions"))
+            .header(AUTHORIZATION, format!("Bearer {raw_key}"))
+            .json(&json!({
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "2"}]
+            }))
+            .send()
+            .await
+            .expect("req2");
+
+        assert_eq!(resp2.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp2
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+
+        release.notify_one();
+        let resp1 = handle1.await.expect("join");
+        assert_eq!(resp1.status(), StatusCode::OK);
+    }
+}

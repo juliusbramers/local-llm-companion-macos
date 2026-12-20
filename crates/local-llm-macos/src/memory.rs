@@ -1,0 +1,205 @@
+use std::ffi::CString;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::MacOsError;
+
+/// macOS kernel VM memory pressure level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MemoryPressure {
+    Normal,
+    Warning,
+    Critical,
+}
+
+/// Point-in-time snapshot of macOS Mach VM statistics, swap usage, and pressure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemorySnapshot {
+    pub page_size: u64,
+    pub free_bytes: u64,
+    pub active_bytes: u64,
+    pub inactive_bytes: u64,
+    pub wired_bytes: u64,
+    pub compressed_bytes: u64,
+    pub swapouts_total: u64,
+    pub swap_used_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub pressure: MemoryPressure,
+}
+
+// Mach VM statistics FFI definitions (`<mach/mach_host.h>`, `<mach/vm_statistics.h>`).
+const HOST_VM_INFO64: libc::c_int = 4;
+const KERN_SUCCESS: libc::c_int = 0;
+
+#[repr(C)]
+#[derive(Default)]
+struct VmStatistics64 {
+    free_count: u32,
+    active_count: u32,
+    inactive_count: u32,
+    wire_count: u32,
+    zero_fill_count: u64,
+    reactivations: u64,
+    pageins: u64,
+    pageouts: u64,
+    faults: u64,
+    cow_faults: u64,
+    lookups: u64,
+    hits: u64,
+    purges: u64,
+    purgeable_count: u32,
+    speculative_count: u32,
+    decompressions: u64,
+    compressions: u64,
+    swapins: u64,
+    swapouts: u64,
+    compressor_page_count: u32,
+    throttled_count: u32,
+    external_page_count: u32,
+    internal_page_count: u32,
+    total_uncompressed_pages_in_compressor: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct XswUsage {
+    xsu_total: u64,
+    xsu_avail: u64,
+    xsu_used: u64,
+    xsu_pagesize: u32,
+    xsu_encrypted: bool,
+}
+
+unsafe extern "C" {
+    fn mach_host_self() -> u32;
+    fn host_statistics64(
+        host_priv: u32,
+        flavor: libc::c_int,
+        host_info64_out: *mut libc::c_int,
+        host_info64_out_cnt: *mut u32,
+    ) -> libc::c_int;
+}
+
+/// Captures a snapshot of macOS VM memory, swap usage, and kernel memory pressure.
+pub fn snapshot_memory() -> Result<MemorySnapshot, MacOsError> {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is a standard POSIX query with no preconditions.
+    let raw_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if raw_page_size <= 0 {
+        return Err(MacOsError::MemoryTelemetry(
+            "failed to query system page size".to_string(),
+        ));
+    }
+    let page_size = raw_page_size as u64;
+
+    let mut vm_stat = VmStatistics64::default();
+    let mut count = (std::mem::size_of::<VmStatistics64>() / std::mem::size_of::<u32>()) as u32;
+
+    // SAFETY: `vm_stat` matches the macOS `vm_statistics64_data_t` layout and `count` is in
+    // `natural_t` (u32) units as required by `host_statistics64`.
+    let kr = unsafe {
+        host_statistics64(
+            mach_host_self(),
+            HOST_VM_INFO64,
+            (&mut vm_stat as *mut VmStatistics64).cast(),
+            &mut count,
+        )
+    };
+    if kr != KERN_SUCCESS {
+        return Err(MacOsError::MemoryTelemetry(format!(
+            "host_statistics64(HOST_VM_INFO64) returned kern_return_t {kr}"
+        )));
+    }
+
+    let swap = query_swap_usage()?;
+    let pressure = query_memory_pressure();
+
+    Ok(MemorySnapshot {
+        page_size,
+        free_bytes: u64::from(vm_stat.free_count).saturating_mul(page_size),
+        active_bytes: u64::from(vm_stat.active_count).saturating_mul(page_size),
+        inactive_bytes: u64::from(vm_stat.inactive_count).saturating_mul(page_size),
+        wired_bytes: u64::from(vm_stat.wire_count).saturating_mul(page_size),
+        compressed_bytes: u64::from(vm_stat.compressor_page_count).saturating_mul(page_size),
+        swapouts_total: vm_stat.swapouts,
+        swap_used_bytes: swap.xsu_used,
+        swap_total_bytes: swap.xsu_total,
+        pressure,
+    })
+}
+
+fn query_swap_usage() -> Result<XswUsage, MacOsError> {
+    let c_name = CString::new("vm.swapusage")
+        .map_err(|_| MacOsError::MemoryTelemetry("invalid sysctl name vm.swapusage".to_string()))?;
+    let mut usage = XswUsage::default();
+    let mut len: libc::size_t = std::mem::size_of::<XswUsage>();
+
+    // SAFETY: `usage` matches `struct xsw_usage` and `len` is its exact byte size.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c_name.as_ptr(),
+            (&mut usage as *mut XswUsage).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(MacOsError::MemoryTelemetry(format!(
+            "sysctlbyname(vm.swapusage) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(usage)
+}
+
+fn query_memory_pressure() -> MemoryPressure {
+    let Ok(c_name) = CString::new("kern.memorystatus_vm_pressure_level") else {
+        return MemoryPressure::Normal;
+    };
+    let mut level: i32 = 0;
+    let mut len: libc::size_t = std::mem::size_of::<i32>();
+
+    // SAFETY: `level` is a valid `i32` buffer of size `len`.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c_name.as_ptr(),
+            (&mut level as *mut i32).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return MemoryPressure::Normal;
+    }
+
+    pressure_from_level(level)
+}
+
+fn pressure_from_level(level: i32) -> MemoryPressure {
+    match level {
+        4.. => MemoryPressure::Critical,
+        2 | 3 => MemoryPressure::Warning,
+        _ => MemoryPressure::Normal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pressure_level_mapping() {
+        assert_eq!(pressure_from_level(1), MemoryPressure::Normal);
+        assert_eq!(pressure_from_level(2), MemoryPressure::Warning);
+        assert_eq!(pressure_from_level(4), MemoryPressure::Critical);
+    }
+
+    #[test]
+    fn snapshot_memory_succeeds_on_macos() {
+        let snap = snapshot_memory().expect("snapshot_memory should succeed on macOS");
+        assert!(snap.page_size >= 4096);
+        assert!(snap.active_bytes + snap.wired_bytes + snap.free_bytes > 0);
+        assert!(snap.swap_used_bytes <= snap.swap_total_bytes || snap.swap_total_bytes == 0);
+    }
+}

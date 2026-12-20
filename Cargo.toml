@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/local-llm",
+    "crates/local-llm-core",
+    "crates/local-llm-macos",
+    "crates/local-llm-service",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/juliusbramers/local-llm-companion-macos"
+rust-version = "1.85"
+
+[workspace.dependencies]
+local-llm-core = { path = "crates/local-llm-core" }
+local-llm-macos = { path = "crates/local-llm-macos" }
+local-llm-service = { path = "crates/local-llm-service" }
+
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+cliclack = "0.5"
+comfy-table = "8"
+flate2 = "1"
+futures-util = "0.3"
+hex = "0.4"
+hyper = "1"
+indicatif = "0.18"
+libc = "0.2"
+objc2 = "0.6"
+objc2-metal = { version = "0.3", features = ["MTLDevice"] }
+owo-colors = "4"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync", "fs", "time", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"

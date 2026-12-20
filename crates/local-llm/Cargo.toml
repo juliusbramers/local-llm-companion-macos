@@ -1,0 +1,27 @@
+[package]
+name = "local-llm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "local-llm"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+cliclack.workspace = true
+comfy-table.workspace = true
+indicatif.workspace = true
+local-llm-core.workspace = true
+local-llm-macos.workspace = true
+local-llm-service.workspace = true
+owo-colors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
