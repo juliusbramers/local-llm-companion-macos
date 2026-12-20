@@ -8,7 +8,6 @@ use comfy_table::{ContentArrangement, Table};
 use indicatif::{ProgressBar, ProgressStyle};
 use local_llm_core::{AppPaths, CatalogEntry};
 use local_llm_service::downloads::{DownloadProgress, DownloadProgressFn};
-use owo_colors::OwoColorize;
 use serde::Serialize;
 
 /// Resolves `AppPaths` from an optional test `--root` override or standard macOS directories.
@@ -99,18 +98,18 @@ pub fn ram_fit_badge(entry: &CatalogEntry, ram_gb: u64) -> &'static str {
     }
 }
 
-/// Formats a colored status pill for terminal output.
+/// Formats a clean status label safe for aligned `comfy-table` cells (no ANSI width drift).
 pub fn status_badge(ok: bool, ok_label: &str, err_label: &str) -> String {
     if ok {
-        format!("{}", ok_label.green().bold())
+        ok_label.to_string()
     } else {
-        format!("{}", err_label.red().bold())
+        err_label.to_string()
     }
 }
 
-/// Formats a warning badge.
+/// Formats a clean warning label safe for aligned `comfy-table` cells.
 pub fn warn_badge(label: &str) -> String {
-    format!("{}", label.yellow().bold())
+    label.to_string()
 }
 
 /// Creates a shared `indicatif` progress bar and a [`DownloadProgressFn`] callback

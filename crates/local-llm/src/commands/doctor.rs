@@ -170,14 +170,14 @@ pub async fn run(ctx: &CommandContext, args: DoctorArgs) -> Result<()> {
             ),
         ]);
     } else if let Some(err) = &report.hardware_error {
-        table.add_row(vec!["Hardware", &format!("{}", err.red())]);
+        table.add_row(vec!["Hardware", err]);
     }
 
     if let Some(mem) = &report.memory {
         let pressure_str = match mem.pressure {
-            MemoryPressure::Normal => format!("{}", "Normal".green()),
-            MemoryPressure::Warning => format!("{}", "Warning".yellow()),
-            MemoryPressure::Critical => format!("{}", "Critical".red().bold()),
+            MemoryPressure::Normal => "Normal",
+            MemoryPressure::Warning => "Warning",
+            MemoryPressure::Critical => "Critical",
         };
         table.add_row(vec![
             "Memory & Swap",
@@ -191,7 +191,7 @@ pub async fn run(ctx: &CommandContext, args: DoctorArgs) -> Result<()> {
             ),
         ]);
     } else if let Some(err) = &report.memory_error {
-        table.add_row(vec!["Memory & Swap", &format!("{}", err.red())]);
+        table.add_row(vec!["Memory & Swap", err]);
     }
 
     table.add_row(vec![
@@ -245,7 +245,7 @@ pub async fn run(ctx: &CommandContext, args: DoctorArgs) -> Result<()> {
         };
         table.add_row(vec!["Tailscale", &ts_summary]);
     } else if let Some(err) = &report.tailscale_error {
-        table.add_row(vec!["Tailscale", &format!("{}", err.yellow())]);
+        table.add_row(vec!["Tailscale", err]);
     }
 
     let svc_summary = if let Some(s) = &report.service {
@@ -265,7 +265,7 @@ pub async fn run(ctx: &CommandContext, args: DoctorArgs) -> Result<()> {
     table.add_row(vec!["Service", &svc_summary]);
 
     if let Some(probe) = &report.smoke_probe {
-        table.add_row(vec!["Smoke Probe", &format!("{}", probe.green())]);
+        table.add_row(vec!["Smoke Probe", probe]);
     }
 
     println!("{table}");

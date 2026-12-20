@@ -8,10 +8,12 @@ use clap::Parser;
 use owo_colors::OwoColorize;
 use tracing_subscriber::EnvFilter;
 
-use crate::cli::Cli;
+use crate::cli::{Cli, Command};
 
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+fn init_tracing(default_info: bool) {
+    let default_level = if default_info { "info" } else { "warn" };
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -21,10 +23,9 @@ fn init_tracing() {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init_tracing();
-
     let cli = Cli::parse();
     let json_mode = cli.json;
+    init_tracing(matches!(cli.command, Command::Serve));
 
     if let Err(err) = commands::dispatch(cli).await {
         if json_mode {

@@ -386,7 +386,7 @@ pub async fn run_status(ctx: &CommandContext, args: StatusArgs) -> Result<()> {
     }
 
     if let Some(probe) = smoke_probe {
-        table.add_row(vec!["Smoke Probe", &format!("{}", probe.green())]);
+        table.add_row(vec!["Smoke Probe", &probe]);
     }
 
     println!("{table}");
