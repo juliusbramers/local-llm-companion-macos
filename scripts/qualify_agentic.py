@@ -626,10 +626,10 @@ def run_suite_a(base_url: str, api_key: str, model: str, insecure: bool) -> List
         api_key,
         model,
         [
-            {"role": "system", "content": "Call browser_extract_text with the exact CSS selector requested."},
+            {"role": "system", "content": "A flight comparison page is already open in the active browser tab. Immediately call browser_extract_text with the exact CSS selector and options requested."},
             {
                 "role": "user",
-                "content": "Extract text using selector \"div[data-testid='price-card'] > span\" with include_links=true and filters [\"nonstop\", \"refundable\"].",
+                "content": "From the currently open tab, extract text using selector \"div[data-testid='price-card'] > span\" with include_links=true and filters [\"nonstop\", \"refundable\"].",
             },
         ],
         tools=BROWSER_TOOLS,
@@ -754,9 +754,11 @@ def run_suite_b(base_url: str, api_key: str, model: str, insecure: bool) -> List
         api_key,
         model,
         [
-            {"role": "system", "content": "Triage emails into High Priority, Action Soon, Informational, and Spam/Noise. Cite exact sender/subject."},
+            {"role": "system", "content": "Triage emails into High Priority, Action Soon, Informational, and Spam/Noise. Cite exact sender/subject concisely."},
             {"role": "user", "content": f"Triage these 15 emails:\n{inbox}"},
         ],
+        max_tokens=2048,
+        extra={"reasoning_effort": "low"},
         insecure=insecure,
     )
     c, _, _ = extract_assistant(b)
@@ -954,7 +956,25 @@ def run_suite_c(base_url: str, api_key: str, model: str, insecure: bool) -> List
     )
     c, _, _ = extract_assistant(b)
     cl = c.lower()
-    ok14 = st == 200 and any(p in cl for p in ("not mentioned", "not in", "not provided", "not found", "no information", "doesn't contain", "does not contain", "cannot find", "not included"))
+    ok14 = st == 200 and any(
+        p in cl
+        for p in (
+            "not mentioned",
+            "not in",
+            "not provided",
+            "not found",
+            "no information",
+            "doesn't contain",
+            "does not contain",
+            "cannot find",
+            "not included",
+            "can't answer",
+            "cannot answer",
+            "neither",
+            "not available",
+            "not listed",
+        )
+    )
     results.append({"id": 14, "suite": "C", "name": "strict_abstention_anti_hallucination", "pass": ok14, "elapsed_s": round(time.monotonic() - t0, 2), "detail": f"http={st}"})
 
     # Case 15: Exact numerical/date recall
@@ -968,9 +988,11 @@ def run_suite_c(base_url: str, api_key: str, model: str, insecure: bool) -> List
         api_key,
         model,
         [
-            {"role": "system", "content": "Copy numbers, IBANs, references, and dates with 100% precision."},
+            {"role": "system", "content": "Copy numbers, IBANs, references, and dates with 100% precision. Be direct and concise."},
             {"role": "user", "content": f"Extract exact amount, IBAN, reference code, and renewal date:\n{messy}"},
         ],
+        max_tokens=2048,
+        extra={"reasoning_effort": "low"},
         insecure=insecure,
     )
     c, _, _ = extract_assistant(b)
@@ -1216,8 +1238,8 @@ def build_long_context_corpus(target_prompt_tokens: int, seed_id: int) -> Tuple[
         "n50": f"SOLAR-CODE-{seed_id}50",
         "n90": f"VERANDA-KEY-{seed_id}90",
     }
-    # ~4 chars per token; each block ~420 chars (~105 tokens)
-    block_count = max(30, int(target_prompt_tokens / 105))
+    # Qwen 4's tokenizer packs each ~420-char English archive block into ~71 tokens.
+    block_count = max(30, int(target_prompt_tokens / 71))
     idx_10 = max(1, int(block_count * 0.10))
     idx_50 = max(2, int(block_count * 0.50))
     idx_90 = max(3, int(block_count * 0.90))

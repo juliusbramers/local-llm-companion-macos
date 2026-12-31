@@ -74,6 +74,32 @@ pub async fn run_service(ctx: &CommandContext, cmd: ServiceCommand) -> Result<()
     }
 }
 
+/// Installs the LaunchAgent plist without printing CLI output (used by `init`).
+pub fn install_service_quiet(ctx: &CommandContext) -> Result<()> {
+    ctx.paths.ensure_dirs()?;
+    let plist_path = ctx.paths.launch_agent_plist();
+    let cfg = build_launch_agent_config(ctx, false)?;
+    install_plist(&plist_path, &cfg)
+        .with_context(|| format!("failed to install LaunchAgent at {}", plist_path.display()))?;
+    Ok(())
+}
+
+/// Starts or reloads the LaunchAgent without printing CLI output (used by `init`).
+pub async fn start_service_quiet(ctx: &CommandContext) -> Result<()> {
+    let plist_path = ctx.paths.launch_agent_plist();
+    if !plist_path.is_file() {
+        install_service_quiet(ctx)?;
+    }
+    if is_loaded(LAUNCH_AGENT_LABEL).unwrap_or(false) {
+        kickstart(LAUNCH_AGENT_LABEL)
+            .context("failed to start already-loaded LaunchAgent via launchctl kickstart")?;
+    } else {
+        bootstrap(&plist_path)
+            .with_context(|| format!("failed to load LaunchAgent {}", plist_path.display()))?;
+    }
+    Ok(())
+}
+
 pub fn run_service_install(ctx: &CommandContext, args: ServiceInstallArgs) -> Result<()> {
     ctx.paths.ensure_dirs()?;
     let plist_path = ctx.paths.launch_agent_plist();

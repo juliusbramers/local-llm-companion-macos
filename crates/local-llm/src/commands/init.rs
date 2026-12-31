@@ -11,10 +11,10 @@ use local_llm_service::tailscale::{
 use owo_colors::OwoColorize;
 use serde::Serialize;
 
-use crate::cli::{ClientConfigFormat, InitArgs, ServiceInstallArgs};
+use crate::cli::{ClientConfigFormat, InitArgs};
 use crate::commands::CommandContext;
 use crate::commands::model::{ensure_dflash2_draft, prompt_for_model_ref, pull_model_ref};
-use crate::commands::service::{run_service_install, run_start};
+use crate::commands::service::{install_service_quiet, start_service_quiet};
 use crate::commands::tailscale::{compute_base_url, render_client_snippet};
 use crate::ui;
 
@@ -251,7 +251,7 @@ pub async fn run(ctx: &CommandContext, args: InitArgs) -> Result<()> {
                 cfg.transport = TransportMode::LocalOnly;
                 Some(ts)
             }
-            Ok(ts) => {
+            Ok(mut ts) => {
                 if chosen_transport == TransportMode::ServeHttps {
                     match enable_tailscale_serve(cfg.gateway_port, cfg.tailscale_https_port) {
                         Ok(EnableServeOutcome::Configured { url }) => {
@@ -260,6 +260,7 @@ pub async fn run(ctx: &CommandContext, args: InitArgs) -> Result<()> {
                                     "Tailscale Serve HTTPS active at {url}/v1"
                                 ))?;
                             }
+                            ts.serve_active_url = Some(url);
                         }
                         Ok(EnableServeOutcome::ConsentRequired { consent_url, .. }) => {
                             if interactive {
@@ -296,20 +297,8 @@ pub async fn run(ctx: &CommandContext, args: InitArgs) -> Result<()> {
     // 7. Install & start launchd LaunchAgent unless --skip-service.
     let mut service_started = false;
     if !args.skip_service {
-        let use_caffeinate = if interactive {
-            cliclack::confirm("Keep Mac awake while the LaunchAgent runs (`caffeinate -i`)?")
-                .initial_value(true)
-                .interact()?
-        } else {
-            true
-        };
-        run_service_install(
-            ctx,
-            ServiceInstallArgs {
-                no_caffeinate: !use_caffeinate,
-            },
-        )?;
-        run_start(ctx).await?;
+        install_service_quiet(ctx)?;
+        start_service_quiet(ctx).await?;
         service_started = true;
     }
 
