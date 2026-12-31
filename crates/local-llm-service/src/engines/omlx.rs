@@ -341,7 +341,10 @@ pub fn build_launch_plan(
     draft_dir: Option<&Path>,
 ) -> ServiceResult<OmlxLaunchPlan> {
     config.validate()?;
-    settings.validate()?;
+    let warnings = settings.validate_for_model(model.family, model.native_context_length)?;
+    for warning in warnings {
+        tracing::warn!(model = %model.id, "{warning}");
+    }
 
     let omlx_version = runtime_state
         .active_omlx_version
@@ -747,6 +750,9 @@ mod tests {
             has_ple_tensors: true,
             ple_bytes: 40,
             trust_remote_code: false,
+            family: local_llm_core::ModelFamily::Qwen4,
+            native_context_length: Some(262_144),
+            reasoning_capability: local_llm_core::ReasoningCapability::Qwen4Enum,
             installed_at: Utc::now(),
         };
 

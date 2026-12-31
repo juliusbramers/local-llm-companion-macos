@@ -62,6 +62,25 @@ pub async fn run(ctx: &CommandContext) -> Result<()> {
     })?;
 
     let settings = config.settings_for(&installed.id);
+    let (family, reasoning_capability) = if installed.family == local_llm_core::ModelFamily::Generic
+        && installed.reasoning_capability == local_llm_core::ReasoningCapability::None
+    {
+        local_llm_core::classify_model_family(
+            None,
+            &installed.repo_id,
+            &installed.id,
+            installed.has_ple_tensors,
+        )
+    } else {
+        (installed.family, installed.reasoning_capability)
+    };
+    let validation_warnings = settings
+        .validate_for_model(family, installed.native_context_length)
+        .context("incompatible model settings")?;
+    for warning in validation_warnings {
+        warn!(model = %installed.id, "{warning}");
+    }
+
     let draft_dir = resolve_draft_dir(&ctx.paths.drafts_dir(), settings.draft_model.as_deref());
 
     let plan = build_launch_plan(
@@ -77,9 +96,6 @@ pub async fn run(ctx: &CommandContext) -> Result<()> {
     let bind_addr = resolve_gateway_bind_addr(&config)?;
     validate_bind_addr(bind_addr)?;
 
-    let is_qwen4 = installed.has_ple_tensors
-        || installed.id.to_ascii_lowercase().contains("qwen4")
-        || installed.repo_id.to_ascii_lowercase().contains("qwen4");
     let thinking_enabled = matches!(settings.thinking, ThinkingMode::Auto);
 
     let engine_spec = EngineLaunchSpec {
@@ -91,7 +107,8 @@ pub async fn run(ctx: &CommandContext) -> Result<()> {
         active_model_id: plan.active_model_alias.clone(),
         context_length: settings.context_length,
         max_tokens: settings.max_tokens,
-        is_qwen4,
+        family,
+        reasoning_capability,
         thinking_enabled,
         engine_log_path: ctx.paths.engine_log(),
     };
@@ -103,7 +120,8 @@ pub async fn run(ctx: &CommandContext) -> Result<()> {
         active_model_id: plan.active_model_alias,
         context_length: settings.context_length,
         max_tokens: settings.max_tokens,
-        is_qwen4,
+        family,
+        reasoning_capability,
         thinking_enabled,
         max_concurrent_requests: config.max_concurrent_requests,
         max_queued_requests: config.max_queued_requests,

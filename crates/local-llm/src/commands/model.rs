@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use local_llm_core::{
     Config, ControlRequest, ControlResponse, DFLASH2_QWEN4_DRAFT, EngineKind, InstalledModel,
-    ModelFormat, ModelsRegistry, ProfileStore, curated_catalog, find_catalog_entry,
-    inspect_model_dir,
+    ModelFormat, ModelsRegistry, ProfileStore, classify_model_family, curated_catalog,
+    find_catalog_entry, inspect_model_dir,
 };
 use local_llm_macos::probe_hardware;
 use local_llm_service::control::send_control_request;
@@ -350,14 +350,27 @@ pub async fn pull_model_ref(
         }
     });
 
-    let (has_ple_tensors, ple_bytes) = if format == ModelFormat::MlxSafetensors {
+    let (has_ple_tensors, ple_bytes, native_context_length, model_type) =
         match inspect_model_dir(&dest_dir) {
-            Ok(ple) => (ple.has_ngram_embeddings, ple.ple_bytes),
-            Err(_) => (catalog_entry.is_some_and(|e| e.requires_ple_offload), 0),
-        }
-    } else {
-        (catalog_entry.is_some_and(|e| e.requires_ple_offload), 0)
-    };
+            Ok(info) => (
+                info.has_ngram_embeddings || catalog_entry.is_some_and(|e| e.requires_ple_offload),
+                info.ple_bytes,
+                info.native_context_length,
+                info.model_type,
+            ),
+            Err(_) => (
+                catalog_entry.is_some_and(|e| e.requires_ple_offload),
+                0,
+                None,
+                None,
+            ),
+        };
+    let (family, reasoning_capability) = classify_model_family(
+        model_type.as_deref(),
+        &plan.repo_id,
+        &model_id,
+        has_ple_tensors,
+    );
 
     let installed = InstalledModel {
         id: model_id,
@@ -371,6 +384,9 @@ pub async fn pull_model_ref(
         has_ple_tensors,
         ple_bytes,
         trust_remote_code,
+        family,
+        native_context_length,
+        reasoning_capability,
         installed_at: local_llm_core::generate_api_key().1.created_at,
     };
 
@@ -433,6 +449,17 @@ async fn run_use(ctx: &CommandContext, args: ModelUseArgs) -> Result<()> {
     } else if !cfg.model_settings.contains_key(&installed.id) {
         let mut settings = cfg.settings_for(&installed.id);
         settings.trust_remote_code = installed.trust_remote_code;
+        if let Some(entry) =
+            find_catalog_entry(&installed.id).or_else(|| find_catalog_entry(&installed.repo_id))
+        {
+            settings.engine = entry.default_engine;
+            if settings.engine == EngineKind::Splash {
+                settings.kv_scheme = local_llm_core::KvScheme::Int8;
+                if let Some(draft) = entry.dflash2_draft {
+                    settings.draft_model = Some(draft.to_string());
+                }
+            }
+        }
         cfg.model_settings.insert(installed.id.clone(), settings);
     }
 

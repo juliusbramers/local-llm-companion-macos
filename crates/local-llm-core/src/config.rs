@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atomic::{read_toml, write_toml_atomic};
 use crate::error::{CoreError, CoreResult};
+use crate::state::ModelFamily;
 
 pub const DEFAULT_GATEWAY_PORT: u16 = 8787;
 pub const DEFAULT_ENGINE_PORT: u16 = 8788;
@@ -493,6 +494,41 @@ impl ModelSettings {
 
         Ok(())
     }
+
+    /// Validates KV scheme and context compatibility against a specific model family
+    /// and its native context length. Returns a list of non-fatal warnings.
+    pub fn validate_for_model(
+        &self,
+        family: ModelFamily,
+        native_context_length: Option<u32>,
+    ) -> CoreResult<Vec<String>> {
+        self.validate()?;
+
+        if self.kv_scheme == KvScheme::Nvfp4 && family != ModelFamily::Qwen4 {
+            return Err(CoreError::Validation(format!(
+                "KV scheme 'nvfp4' is only supported on Qwen 4 models (got family '{}'); use 'int8' or 'affine8'",
+                family.as_str()
+            )));
+        }
+
+        if self.kv_scheme == KvScheme::Turboquant && family == ModelFamily::Qwen4 {
+            return Err(CoreError::Validation(
+                "KV scheme 'turboquant' is unsupported on Qwen 4 QSA attention in stock oMLX 0.8.9; use 'affine8' (default) or 'affine4'".to_string(),
+            ));
+        }
+
+        let mut warnings = Vec::new();
+        if let Some(native_ctx) = native_context_length
+            && self.context_length > native_ctx
+        {
+            warnings.push(format!(
+                "configured context_length ({}) exceeds model native context length ({native_ctx})",
+                self.context_length
+            ));
+        }
+
+        Ok(warnings)
+    }
 }
 
 #[cfg(test)]
@@ -591,6 +627,33 @@ mod tests {
             ..ModelSettings::default()
         };
         assert!(s.validate().is_ok());
+
+        // Family-aware validation: nvfp4 rejected on non-Qwen4, turboquant rejected on Qwen4.
+        let nvfp4 = ModelSettings {
+            kv_scheme: KvScheme::Nvfp4,
+            ..ModelSettings::default()
+        };
+        assert!(nvfp4.validate_for_model(ModelFamily::Qwen4, None).is_ok());
+        assert!(
+            nvfp4
+                .validate_for_model(ModelFamily::Mistral5Nano, None)
+                .is_err()
+        );
+
+        let tq = ModelSettings {
+            kv_scheme: KvScheme::Turboquant,
+            ..ModelSettings::default()
+        };
+        assert!(tq.validate_for_model(ModelFamily::Qwen4, None).is_err());
+        assert!(tq.validate_for_model(ModelFamily::Qwen3, None).is_ok());
+
+        let warnings = ModelSettings {
+            context_length: 131_072,
+            ..ModelSettings::default()
+        }
+        .validate_for_model(ModelFamily::MistralDense, Some(65_536))
+        .expect("exceeding native ctx warns, does not error");
+        assert_eq!(warnings.len(), 1);
     }
 
     #[test]

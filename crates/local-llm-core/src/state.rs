@@ -16,6 +16,114 @@ const fn default_schema_version() -> u32 {
     1
 }
 
+/// Structured model family used for family-aware gateway and validation rules.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelFamily {
+    Qwen4,
+    Qwen3,
+    Mistral5Nano,
+    MistralDense,
+    MuseGlimmer,
+    #[default]
+    Generic,
+}
+
+impl ModelFamily {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Qwen4 => "qwen4",
+            Self::Qwen3 => "qwen3",
+            Self::Mistral5Nano => "mistral5-nano",
+            Self::MistralDense => "mistral-dense",
+            Self::MuseGlimmer => "muse-glimmer",
+            Self::Generic => "generic",
+        }
+    }
+}
+
+/// Reasoning-effort normalization schema supported by a model family.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReasoningCapability {
+    #[default]
+    None,
+    /// `off` / `low` / `high` / `xhigh`
+    Qwen4Enum,
+    /// `low` / `high` / `max` (no native `none`/`off` mode)
+    Mistral5NanoEnum,
+    /// `none` / `high`
+    MistralSmall4Enum,
+    Generic,
+}
+
+/// Classifies a model into its structured [`ModelFamily`] and [`ReasoningCapability`]
+/// from `config.json` / GGUF `architecture`, repo ID, alias, and PLE tensor presence.
+pub fn classify_model_family(
+    arch_or_model_type: Option<&str>,
+    repo_id: &str,
+    alias: &str,
+    has_ple: bool,
+) -> (ModelFamily, ReasoningCapability) {
+    let arch = arch_or_model_type
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let repo_lower = repo_id.to_ascii_lowercase();
+    let alias_lower = alias.to_ascii_lowercase();
+
+    if has_ple
+        || arch.starts_with("qwen4")
+        || repo_lower.contains("qwen4")
+        || alias_lower.starts_with("qwen4")
+    {
+        return (ModelFamily::Qwen4, ReasoningCapability::Qwen4Enum);
+    }
+
+    if arch.contains("nemochonk")
+        || arch.contains("mistral5")
+        || repo_lower.contains("nemochonk")
+        || repo_lower.contains("mistral5")
+        || alias_lower.starts_with("mistral5-nano")
+    {
+        return (
+            ModelFamily::Mistral5Nano,
+            ReasoningCapability::Mistral5NanoEnum,
+        );
+    }
+
+    if arch.contains("muse")
+        || arch.contains("glimmer")
+        || repo_lower.contains("muse-glimmer")
+        || alias_lower.starts_with("muse")
+    {
+        return (ModelFamily::MuseGlimmer, ReasoningCapability::Generic);
+    }
+
+    if arch.starts_with("qwen3") || repo_lower.contains("qwen3") || alias_lower.starts_with("qwen3")
+    {
+        return (ModelFamily::Qwen3, ReasoningCapability::Generic);
+    }
+
+    if arch.contains("mistral")
+        || arch.contains("ministral")
+        || repo_lower.contains("mistral")
+        || repo_lower.contains("ministral")
+        || repo_lower.contains("devstral")
+        || alias_lower.starts_with("ministral")
+        || alias_lower.starts_with("devstral")
+    {
+        let cap = if repo_lower.contains("mistral-small-4") {
+            ReasoningCapability::MistralSmall4Enum
+        } else {
+            ReasoningCapability::None
+        };
+        return (ModelFamily::MistralDense, cap);
+    }
+
+    (ModelFamily::Generic, ReasoningCapability::None)
+}
+
 /// Metadata for a locally installed model recorded in `models.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledModel {
@@ -30,6 +138,12 @@ pub struct InstalledModel {
     pub has_ple_tensors: bool,
     pub ple_bytes: u64,
     pub trust_remote_code: bool,
+    #[serde(default)]
+    pub family: ModelFamily,
+    #[serde(default)]
+    pub native_context_length: Option<u32>,
+    #[serde(default)]
+    pub reasoning_capability: ReasoningCapability,
     pub installed_at: DateTime<Utc>,
 }
 
@@ -279,6 +393,9 @@ mod tests {
             has_ple_tensors: true,
             ple_bytes: 12_000_000_000,
             trust_remote_code: false,
+            family: ModelFamily::Qwen4,
+            native_context_length: Some(262_144),
+            reasoning_capability: ReasoningCapability::Qwen4Enum,
             installed_at: Utc::now(),
         });
         reg.save(&models_path).expect("save models");

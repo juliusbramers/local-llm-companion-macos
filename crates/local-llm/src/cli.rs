@@ -125,6 +125,10 @@ pub struct InitArgs {
     /// Skip LaunchAgent installation and service startup during setup.
     #[arg(long)]
     pub skip_service: bool,
+
+    /// Explicitly authorize `trust_remote_code` for models containing Python files (unattended setup).
+    #[arg(long)]
+    pub trust_remote_code: bool,
 }
 
 #[derive(Debug, Args)]

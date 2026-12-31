@@ -1,17 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{CoreError, CoreResult};
+use crate::state::{ModelFamily, ReasoningCapability, classify_model_family};
 
 /// Upper bound on safetensors JSON header size (128 MiB) to guard against corrupt files.
 const MAX_SAFETENSORS_HEADER_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_GGUF_KV_PAIRS: u64 = 4_096;
+const MAX_GGUF_STRING_BYTES: u64 = 1_048_576;
 
-/// Result of inspecting a model directory for Qwen 4 Per-Layer Embedding (PLE) tensors.
+/// Result of inspecting a model directory (safetensors and/or GGUF) for model family,
+/// native context length, and Qwen 4 Per-Layer Embedding (PLE) tensors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PleInspection {
     pub model_type: Option<String>,
@@ -19,6 +23,19 @@ pub struct PleInspection {
     pub has_ngram_embeddings: bool,
     pub ple_bytes: u64,
     pub total_weight_bytes: u64,
+    pub native_context_length: Option<u32>,
+    pub family: ModelFamily,
+    pub reasoning_capability: ReasoningCapability,
+}
+
+/// Metadata extracted from a GGUF v2/v3 file header without reading tensor weights.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GgufInspection {
+    pub version: u32,
+    pub tensor_count: u64,
+    pub architecture: Option<String>,
+    pub context_length: Option<u32>,
+    pub has_ple_or_engram: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -27,8 +44,8 @@ struct SafetensorsIndex {
     weight_map: BTreeMap<String, String>,
 }
 
-/// Inspects `dir` for Qwen 4 `model_type` and `.ngram_embedding.` PLE tensors by reading
-/// `config.json` and only the 8-byte length-prefixed JSON headers of safetensors files.
+/// Inspects `dir` for model architecture, native context length, and Qwen 4 PLE tensors
+/// by reading `config.json`, 8-byte length-prefixed safetensors headers, and/or GGUF v2/v3 headers.
 pub fn inspect_model_dir(dir: &Path) -> CoreResult<PleInspection> {
     if !dir.is_dir() {
         return Err(CoreError::Safetensors(format!(
@@ -37,9 +54,7 @@ pub fn inspect_model_dir(dir: &Path) -> CoreResult<PleInspection> {
         )));
     }
 
-    let model_type = read_model_type(dir)?;
-    let is_qwen4 = model_type.as_deref().is_some_and(is_qwen4_model_type);
-
+    let (mut model_type, mut native_context_length) = read_config_metadata(dir)?;
     let shard_paths = discover_safetensors_files(dir)?;
     let mut has_ngram_embeddings = false;
     let mut ple_bytes: u64 = 0;
@@ -54,19 +69,50 @@ pub fn inspect_model_dir(dir: &Path) -> CoreResult<PleInspection> {
         total_weight_bytes = total_weight_bytes.saturating_add(stats.total_weight_bytes);
     }
 
+    // Also inspect GGUF headers when present (e.g. Unsloth Dynamic v3.5, Muse Glimmer, Mistral 5 GGUF).
+    let gguf_paths = discover_gguf_files(dir)?;
+    for gguf in gguf_paths {
+        if let Ok(info) = inspect_gguf_header(&gguf) {
+            if model_type.is_none() {
+                model_type = info.architecture;
+            }
+            if native_context_length.is_none() {
+                native_context_length = info.context_length;
+            }
+            if info.has_ple_or_engram {
+                has_ngram_embeddings = true;
+            }
+        }
+        if let Ok(meta) = fs::metadata(&gguf) {
+            total_weight_bytes = total_weight_bytes.saturating_add(meta.len());
+        }
+    }
+
+    let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let is_qwen4 = model_type.as_deref().is_some_and(is_qwen4_model_type) || has_ngram_embeddings;
+    let (family, reasoning_capability) = classify_model_family(
+        model_type.as_deref(),
+        dir_name,
+        dir_name,
+        has_ngram_embeddings,
+    );
+
     Ok(PleInspection {
         model_type,
         is_qwen4,
         has_ngram_embeddings,
         ple_bytes,
         total_weight_bytes,
+        native_context_length,
+        family,
+        reasoning_capability,
     })
 }
 
-fn read_model_type(dir: &Path) -> CoreResult<Option<String>> {
+fn read_config_metadata(dir: &Path) -> CoreResult<(Option<String>, Option<u32>)> {
     let config_path = dir.join("config.json");
     if !config_path.exists() {
-        return Ok(None);
+        return Ok((None, None));
     }
     let raw = fs::read_to_string(&config_path)?;
     let value: Value = serde_json::from_str(&raw)?;
@@ -80,7 +126,219 @@ fn read_model_type(dir: &Path) -> CoreResult<Option<String>> {
                 .and_then(Value::as_str)
         })
         .map(ToString::to_string);
-    Ok(model_type)
+    let native_ctx = value
+        .get("max_position_embeddings")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            value
+                .get("text_config")
+                .and_then(|tc| tc.get("max_position_embeddings"))
+                .and_then(Value::as_u64)
+        })
+        .and_then(|v| u32::try_from(v).ok());
+    Ok((model_type, native_ctx))
+}
+
+fn discover_gguf_files(dir: &Path) -> CoreResult<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Lean, zero-dependency GGUF v2/v3 header reader extracting `general.architecture`,
+/// `<arch>.context_length`, and PLE/engram hints without reading weight payloads.
+pub fn inspect_gguf_header(path: &Path) -> CoreResult<GgufInspection> {
+    let mut file = File::open(path)?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).map_err(|err| {
+        CoreError::Safetensors(format!(
+            "failed to read GGUF magic from {}: {err}",
+            path.display()
+        ))
+    })?;
+    if &magic != b"GGUF" {
+        return Err(CoreError::Safetensors(format!(
+            "invalid GGUF magic in {}",
+            path.display()
+        )));
+    }
+
+    let version = read_u32_le(&mut file)?;
+    if version != 2 && version != 3 {
+        return Err(CoreError::Safetensors(format!(
+            "unsupported GGUF version {version} in {}",
+            path.display()
+        )));
+    }
+
+    let tensor_count = read_u64_le(&mut file)?;
+    let kv_count = read_u64_le(&mut file)?;
+
+    let mut architecture: Option<String> = None;
+    let mut context_length: Option<u32> = None;
+    let mut has_ple_or_engram = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        let l = n.to_ascii_lowercase();
+        l.contains("engram") || l.contains("ple")
+    });
+
+    let limit = kv_count.min(MAX_GGUF_KV_PAIRS);
+    for _ in 0..limit {
+        let key = read_gguf_string(&mut file)?;
+        let val_type = read_u32_le(&mut file)?;
+
+        if key == "general.architecture" && val_type == 8 {
+            architecture = Some(read_gguf_string(&mut file)?);
+            continue;
+        }
+
+        if key.ends_with(".context_length") {
+            match val_type {
+                4 => context_length = Some(read_u32_le(&mut file)?),
+                5 => {
+                    let v = read_i32_le(&mut file)?;
+                    if v > 0 {
+                        context_length = Some(v as u32);
+                    }
+                }
+                10 => {
+                    let v = read_u64_le(&mut file)?;
+                    context_length = u32::try_from(v).ok();
+                }
+                11 => {
+                    let v = read_i64_le(&mut file)?;
+                    if v > 0 {
+                        context_length = u32::try_from(v as u64).ok();
+                    }
+                }
+                other => skip_gguf_value(&mut file, other)?,
+            }
+            continue;
+        }
+
+        let key_lower = key.to_ascii_lowercase();
+        if key_lower.contains("ngram") || key_lower.contains("engram") || key_lower.contains("ple")
+        {
+            has_ple_or_engram = true;
+        }
+
+        skip_gguf_value(&mut file, val_type)?;
+    }
+
+    Ok(GgufInspection {
+        version,
+        tensor_count,
+        architecture,
+        context_length,
+        has_ple_or_engram,
+    })
+}
+
+fn read_u32_le<R: Read>(r: &mut R) -> CoreResult<u32> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf)?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_i32_le<R: Read>(r: &mut R) -> CoreResult<i32> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf)?;
+    Ok(i32::from_le_bytes(buf))
+}
+
+fn read_u64_le<R: Read>(r: &mut R) -> CoreResult<u64> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf)?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn read_i64_le<R: Read>(r: &mut R) -> CoreResult<i64> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf)?;
+    Ok(i64::from_le_bytes(buf))
+}
+
+fn read_gguf_string<R: Read>(r: &mut R) -> CoreResult<String> {
+    let len = read_u64_le(r)?;
+    if len > MAX_GGUF_STRING_BYTES {
+        return Err(CoreError::Safetensors(format!(
+            "GGUF string length {len} exceeds limit"
+        )));
+    }
+    let mut buf = vec![0u8; len as usize];
+    r.read_exact(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn skip_gguf_value<R: Read + Seek>(r: &mut R, val_type: u32) -> CoreResult<()> {
+    match val_type {
+        // UINT8, INT8, BOOL
+        0 | 1 | 7 => {
+            r.seek(SeekFrom::Current(1))?;
+        }
+        // UINT16, INT16
+        2 | 3 => {
+            r.seek(SeekFrom::Current(2))?;
+        }
+        // UINT32, INT32, FLOAT32
+        4..=6 => {
+            r.seek(SeekFrom::Current(4))?;
+        }
+        // STRING
+        8 => {
+            let len = read_u64_le(r)?;
+            r.seek(SeekFrom::Current(i64::try_from(len).map_err(|_| {
+                CoreError::Safetensors("GGUF seek overflow".into())
+            })?))?;
+        }
+        // ARRAY
+        9 => {
+            let elem_type = read_u32_le(r)?;
+            let count = read_u64_le(r)?;
+            if let Some(elem_size) = gguf_scalar_size(elem_type) {
+                let skip = count
+                    .checked_mul(elem_size)
+                    .and_then(|v| i64::try_from(v).ok())
+                    .ok_or_else(|| CoreError::Safetensors("GGUF array size overflow".into()))?;
+                r.seek(SeekFrom::Current(skip))?;
+            } else {
+                for _ in 0..count {
+                    skip_gguf_value(r, elem_type)?;
+                }
+            }
+        }
+        // UINT64, INT64, FLOAT64
+        10..=12 => {
+            r.seek(SeekFrom::Current(8))?;
+        }
+        other => {
+            return Err(CoreError::Safetensors(format!(
+                "unsupported GGUF metadata value type {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+const fn gguf_scalar_size(val_type: u32) -> Option<u64> {
+    match val_type {
+        0 | 1 | 7 => Some(1),
+        2 | 3 => Some(2),
+        4..=6 => Some(4),
+        10..=12 => Some(8),
+        _ => None,
+    }
 }
 
 fn is_qwen4_model_type(model_type: &str) -> bool {
@@ -348,5 +606,49 @@ mod tests {
         assert!(!result.has_ngram_embeddings);
         assert_eq!(result.ple_bytes, 0);
         assert_eq!(result.total_weight_bytes, 2_097_152);
+        assert_eq!(result.family, ModelFamily::Qwen3);
+    }
+
+    #[test]
+    fn inspects_gguf_v3_header_metadata() {
+        let dir = tempdir().expect("tempdir");
+        let gguf_path = dir.path().join("model.gguf");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&42u64.to_le_bytes()); // tensor_count
+        buf.extend_from_slice(&2u64.to_le_bytes()); // kv_count
+
+        // KV 1: general.architecture = "qwen4moe"
+        let k1 = b"general.architecture";
+        let v1 = b"qwen4moe";
+        buf.extend_from_slice(&(k1.len() as u64).to_le_bytes());
+        buf.extend_from_slice(k1);
+        buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+        buf.extend_from_slice(&(v1.len() as u64).to_le_bytes());
+        buf.extend_from_slice(v1);
+
+        // KV 2: qwen4moe.context_length = 262144
+        let k2 = b"qwen4moe.context_length";
+        buf.extend_from_slice(&(k2.len() as u64).to_le_bytes());
+        buf.extend_from_slice(k2);
+        buf.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        buf.extend_from_slice(&262_144u32.to_le_bytes());
+
+        fs::write(&gguf_path, &buf).expect("write gguf");
+
+        let info = inspect_gguf_header(&gguf_path).expect("inspect gguf");
+        assert_eq!(info.version, 3);
+        assert_eq!(info.tensor_count, 42);
+        assert_eq!(info.architecture.as_deref(), Some("qwen4moe"));
+        assert_eq!(info.context_length, Some(262_144));
+
+        let dir_info = inspect_model_dir(dir.path()).expect("inspect dir");
+        assert_eq!(dir_info.native_context_length, Some(262_144));
+        assert_eq!(dir_info.family, ModelFamily::Qwen4);
+        assert_eq!(
+            dir_info.reasoning_capability,
+            ReasoningCapability::Qwen4Enum
+        );
     }
 }

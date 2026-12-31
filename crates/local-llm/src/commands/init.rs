@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use local_llm_core::{
-    Config, EngineKind, OMLX_V0_8_9, ProfileStore, RuntimeState, TransportMode, generate_api_key,
-    recommend_for_ram,
+    Config, EngineKind, KvScheme, OMLX_V0_8_9, ProfileStore, RuntimeState, TransportMode,
+    find_catalog_entry, generate_api_key, recommend_for_ram,
 };
 use local_llm_macos::{ChipTier, probe_hardware};
 use local_llm_service::engines::{provision_omlx, provision_splash, select_splash_runtime};
@@ -74,7 +74,9 @@ pub async fn run(ctx: &CommandContext, args: InitArgs) -> Result<()> {
     // 2. Profile & model selection.
     let recommended = recommend_for_ram(ram_gb);
     let profile_store = ProfileStore::load(&ctx.paths.profiles_file())?;
-    let default_profile_name = if ram_gb >= 32 {
+    let default_profile_name = if ram_gb >= 64 {
+        "qwen4-128k-64g"
+    } else if ram_gb >= 32 {
         "qwen4-daily"
     } else {
         "qwen36-safe"
@@ -90,10 +92,17 @@ pub async fn run(ctx: &CommandContext, args: InitArgs) -> Result<()> {
                 .with_context(|| format!("unknown profile '{p}'"))?;
             (Some(chosen.name), chosen.settings, chosen.model_alias)
         } else if explicit_model {
-            // When the user explicitly selects a model (e.g. `--model qwen35-9b`) without
-            // specifying `--profile`, start from clean model defaults instead of forcing a
-            // Qwen 4 MoE offload profile onto a non-Qwen-4 or dense model.
-            (None, local_llm_core::ModelSettings::default(), None)
+            // When the user explicitly selects a model (e.g. `--model muse-glimmer-1.5-30b`) without
+            // specifying `--profile`, seed from catalog defaults (engine, draft model, KV scheme).
+            let mut settings = local_llm_core::ModelSettings::default();
+            if let Some(entry) = args.model.as_deref().and_then(find_catalog_entry) {
+                settings.engine = entry.default_engine;
+                if settings.engine == EngineKind::Splash {
+                    settings.kv_scheme = KvScheme::Int8;
+                    settings.draft_model = entry.dflash2_draft.map(ToString::to_string);
+                }
+            }
+            (None, settings, None)
         } else if interactive {
             let mut sel = cliclack::select("Choose a starting tuning profile")
                 .initial_value(default_profile_name.to_string());
@@ -172,10 +181,10 @@ pub async fn run(ctx: &CommandContext, args: InitArgs) -> Result<()> {
         }
     }
 
-    // 4. Download selected model (+ DFlash2 draft if Splash engine).
-    let installed = pull_model_ref(ctx, &model_ref, false).await?;
+    // 4. Download selected model (+ DFlash2 draft if Splash engine & model supports it).
+    let installed = pull_model_ref(ctx, &model_ref, args.trust_remote_code).await?;
 
-    if base_settings.engine == EngineKind::Splash && installed.has_ple_tensors {
+    if base_settings.engine == EngineKind::Splash && base_settings.draft_model.is_some() {
         let _ = ensure_dflash2_draft(ctx).await?;
     }
 

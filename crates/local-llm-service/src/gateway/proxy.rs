@@ -14,6 +14,7 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::Stream;
+use local_llm_core::{ModelFamily, ReasoningCapability};
 use local_llm_macos::SleepAssertion;
 use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
@@ -44,7 +45,8 @@ pub struct GatewayConfig {
     pub active_model_id: String,
     pub context_length: u32,
     pub max_tokens: u32,
-    pub is_qwen4: bool,
+    pub family: ModelFamily,
+    pub reasoning_capability: ReasoningCapability,
     pub thinking_enabled: bool,
     pub max_concurrent_requests: usize,
     pub max_queued_requests: usize,
@@ -147,6 +149,27 @@ pub fn normalize_qwen4_reasoning_effort(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// Normalizes OpenAI-style `reasoning_effort` values for Mistral 5 Nano (`low` / `high` / `max`).
+///
+/// Mistral 5 Nano has no native `none`/`off` mode; `"none" | "minimal" | "off"` map to `"low"`.
+pub fn normalize_mistral5_nano_reasoning_effort(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "minimal" | "off" | "low" => Some("low"),
+        "medium" | "high" => Some("high"),
+        "xhigh" | "max" | "ultra" => Some("max"),
+        _ => None,
+    }
+}
+
+/// Normalizes OpenAI-style `reasoning_effort` values for Mistral Small 4 (`none` / `high`).
+pub fn normalize_mistral_small4_reasoning_effort(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "minimal" | "off" => Some("none"),
+        "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => Some("high"),
+        _ => None,
+    }
+}
+
 /// Rewrites a `/v1/chat/completions` JSON request body according to active model
 /// safety caps and Qwen 4 thinking/reasoning-effort rules.
 ///
@@ -204,9 +227,60 @@ pub fn rewrite_chat_request(
     let effective_max = requested_max.map_or(cap, |v| v.min(cap));
     obj.insert("max_tokens".to_string(), Value::from(effective_max));
 
-    if cfg.is_qwen4 {
-        if cfg.thinking_enabled {
-            if let Some(raw_effort) = obj.remove("reasoning_effort")
+    match cfg.reasoning_capability {
+        ReasoningCapability::Qwen4Enum => {
+            if cfg.thinking_enabled {
+                if let Some(raw_effort) = obj.remove("reasoning_effort")
+                    && !raw_effort.is_null()
+                {
+                    let effort_str = raw_effort.as_str().ok_or_else(|| {
+                        openai_error(
+                            StatusCode::BAD_REQUEST,
+                            "reasoning_effort must be a string",
+                            "invalid_request_error",
+                            Some("reasoning_effort"),
+                            Some("invalid_reasoning_effort"),
+                        )
+                    })?;
+
+                    let normalized =
+                        normalize_qwen4_reasoning_effort(effort_str).ok_or_else(|| {
+                            openai_error(
+                                StatusCode::BAD_REQUEST,
+                                &format!(
+                                    "unsupported reasoning_effort '{effort_str}' (expected one of: none, minimal, off, low, medium, high, xhigh, max, ultra)"
+                                ),
+                                "invalid_request_error",
+                                Some("reasoning_effort"),
+                                Some("invalid_reasoning_effort"),
+                            )
+                        })?;
+
+                    let kwargs_entry = obj
+                        .entry("chat_template_kwargs".to_string())
+                        .or_insert_with(|| Value::Object(Map::new()));
+
+                    let Some(kwargs_obj) = kwargs_entry.as_object_mut() else {
+                        return Err(openai_error(
+                            StatusCode::BAD_REQUEST,
+                            "chat_template_kwargs must be a JSON object",
+                            "invalid_request_error",
+                            Some("chat_template_kwargs"),
+                            Some("invalid_chat_template_kwargs"),
+                        ));
+                    };
+
+                    kwargs_obj.insert(
+                        "reasoning_effort".to_string(),
+                        Value::String(normalized.to_string()),
+                    );
+                }
+            } else {
+                obj.remove("reasoning_effort");
+            }
+        }
+        ReasoningCapability::Mistral5NanoEnum => {
+            if let Some(raw_effort) = obj.get("reasoning_effort").cloned()
                 && !raw_effort.is_null()
             {
                 let effort_str = raw_effort.as_str().ok_or_else(|| {
@@ -219,39 +293,68 @@ pub fn rewrite_chat_request(
                     )
                 })?;
 
-                let normalized = normalize_qwen4_reasoning_effort(effort_str).ok_or_else(|| {
+                let lower = effort_str.trim().to_ascii_lowercase();
+                if matches!(lower.as_str(), "none" | "minimal" | "off") {
+                    debug!(
+                        requested = effort_str,
+                        "Mistral 5 Nano has no native off reasoning mode; mapping to 'low'"
+                    );
+                }
+
+                let normalized =
+                    normalize_mistral5_nano_reasoning_effort(effort_str).ok_or_else(|| {
+                        openai_error(
+                            StatusCode::BAD_REQUEST,
+                            &format!(
+                                "unsupported reasoning_effort '{effort_str}' for Mistral 5 Nano (expected: low, medium/high, xhigh/max)"
+                            ),
+                            "invalid_request_error",
+                            Some("reasoning_effort"),
+                            Some("invalid_reasoning_effort"),
+                        )
+                    })?;
+
+                obj.insert(
+                    "reasoning_effort".to_string(),
+                    Value::String(normalized.to_string()),
+                );
+            }
+        }
+        ReasoningCapability::MistralSmall4Enum => {
+            if let Some(raw_effort) = obj.get("reasoning_effort").cloned()
+                && !raw_effort.is_null()
+            {
+                let effort_str = raw_effort.as_str().ok_or_else(|| {
                     openai_error(
                         StatusCode::BAD_REQUEST,
-                        &format!(
-                            "unsupported reasoning_effort '{effort_str}' (expected one of: none, minimal, off, low, medium, high, xhigh, max, ultra)"
-                        ),
+                        "reasoning_effort must be a string",
                         "invalid_request_error",
                         Some("reasoning_effort"),
                         Some("invalid_reasoning_effort"),
                     )
                 })?;
-
-                let kwargs_entry = obj
-                    .entry("chat_template_kwargs".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()));
-
-                let Some(kwargs_obj) = kwargs_entry.as_object_mut() else {
-                    return Err(openai_error(
-                        StatusCode::BAD_REQUEST,
-                        "chat_template_kwargs must be a JSON object",
-                        "invalid_request_error",
-                        Some("chat_template_kwargs"),
-                        Some("invalid_chat_template_kwargs"),
-                    ));
-                };
-
-                kwargs_obj.insert(
+                let normalized =
+                    normalize_mistral_small4_reasoning_effort(effort_str).ok_or_else(|| {
+                        openai_error(
+                            StatusCode::BAD_REQUEST,
+                            &format!(
+                                "unsupported reasoning_effort '{effort_str}' for Mistral Small 4 (expected: none or high)"
+                            ),
+                            "invalid_request_error",
+                            Some("reasoning_effort"),
+                            Some("invalid_reasoning_effort"),
+                        )
+                    })?;
+                obj.insert(
                     "reasoning_effort".to_string(),
                     Value::String(normalized.to_string()),
                 );
             }
-        } else {
-            obj.remove("reasoning_effort");
+        }
+        ReasoningCapability::None | ReasoningCapability::Generic => {
+            if !cfg.thinking_enabled {
+                obj.remove("reasoning_effort");
+            }
         }
     }
 
@@ -934,7 +1037,8 @@ mod tests {
             active_model_id: "qwen4-35b-a3b".to_string(),
             context_length: 65_536,
             max_tokens: 4_096,
-            is_qwen4: true,
+            family: ModelFamily::Qwen4,
+            reasoning_capability: ReasoningCapability::Qwen4Enum,
             thinking_enabled: true,
             max_concurrent_requests: 1,
             max_queued_requests: 1,
@@ -968,6 +1072,30 @@ mod tests {
         assert_eq!(normalize_qwen4_reasoning_effort("max"), Some("xhigh"));
         assert_eq!(normalize_qwen4_reasoning_effort("ultra"), Some("xhigh"));
         assert_eq!(normalize_qwen4_reasoning_effort("turbo"), None);
+
+        assert_eq!(normalize_mistral5_nano_reasoning_effort("off"), Some("low"));
+        assert_eq!(
+            normalize_mistral5_nano_reasoning_effort("none"),
+            Some("low")
+        );
+        assert_eq!(normalize_mistral5_nano_reasoning_effort("low"), Some("low"));
+        assert_eq!(
+            normalize_mistral5_nano_reasoning_effort("medium"),
+            Some("high")
+        );
+        assert_eq!(
+            normalize_mistral5_nano_reasoning_effort("high"),
+            Some("high")
+        );
+        assert_eq!(
+            normalize_mistral5_nano_reasoning_effort("xhigh"),
+            Some("max")
+        );
+        assert_eq!(
+            normalize_mistral5_nano_reasoning_effort("ultra"),
+            Some("max")
+        );
+        assert_eq!(normalize_mistral5_nano_reasoning_effort("turbo"), None);
     }
 
     #[test]

@@ -94,42 +94,12 @@ pub struct CatalogEntry {
     pub trust_remote_code: bool,
     pub default_engine: EngineKind,
     pub dflash2_draft: Option<&'static str>,
+    pub license: &'static str,
+    pub use_case: &'static str,
     pub summary: &'static str,
 }
 
 const CURATED_CATALOG: &[CatalogEntry] = &[
-    CatalogEntry {
-        alias: "qwen4-4bit",
-        repo_id: "mlx-community/Qwen4-35B-A3B-4bit-text",
-        publisher: "mlx-community",
-        format: ModelFormat::MlxSafetensors,
-        subdir: None,
-        min_ram_gb: 32,
-        recommended_ram_gb: 32,
-        disk_gb: 31.3,
-        resident_gb: 19.4,
-        requires_ple_offload: true,
-        trust_remote_code: false,
-        default_engine: EngineKind::Omlx,
-        dflash2_draft: Some(DFLASH2_QWEN4_DRAFT),
-        summary: "32 GB pilot Qwen 4 MLX 4-bit (oMLX w/ PLE offload & expert residency, or Splash-M1); 48 GB+ native",
-    },
-    CatalogEntry {
-        alias: "qwen4-3bit",
-        repo_id: "mlx-community/Qwen4-35B-A3B-3bit-text",
-        publisher: "mlx-community",
-        format: ModelFormat::MlxSafetensors,
-        subdir: None,
-        min_ram_gb: 24,
-        recommended_ram_gb: 32,
-        disk_gb: 24.3,
-        resident_gb: 12.4,
-        requires_ple_offload: true,
-        trust_remote_code: false,
-        default_engine: EngineKind::Omlx,
-        dflash2_draft: Some(DFLASH2_QWEN4_DRAFT),
-        summary: "Lightest zero-remote-code Qwen 4 MLX 3-bit; ideal for 32 GB extended context",
-    },
     CatalogEntry {
         alias: "qwen4-oq3h",
         repo_id: "Jundot/Qwen4-35B-A3B-oQ3h-mtp",
@@ -144,7 +114,99 @@ const CURATED_CATALOG: &[CatalogEntry] = &[
         trust_remote_code: true,
         default_engine: EngineKind::Omlx,
         dflash2_draft: Some(DFLASH2_QWEN4_DRAFT),
-        summary: "32 GB M1 Max quality/memory sweet spot (oQh v2 trellis, opt-in trust_remote_code)",
+        license: "Apache-2.0",
+        use_case: "daily-agentic",
+        summary: "32 GB M1/M2 Max daily personal-assistant leader (100% experts, 114K-131K ctx, opt-in trust_remote_code)",
+    },
+    CatalogEntry {
+        alias: "qwen4-3bit",
+        repo_id: "mlx-community/Qwen4-35B-A3B-3bit-text",
+        publisher: "mlx-community",
+        format: ModelFormat::MlxSafetensors,
+        subdir: None,
+        min_ram_gb: 24,
+        recommended_ram_gb: 32,
+        disk_gb: 24.3,
+        resident_gb: 15.3,
+        requires_ple_offload: true,
+        trust_remote_code: false,
+        default_engine: EngineKind::Omlx,
+        dflash2_draft: Some(DFLASH2_QWEN4_DRAFT),
+        license: "Apache-2.0",
+        use_case: "long-context",
+        summary: "Lightest zero-remote-code Qwen 4 MLX 3-bit (~15.3 GB resident); ideal for 32 GB extended context",
+    },
+    CatalogEntry {
+        alias: "qwen4-4bit",
+        repo_id: "mlx-community/Qwen4-35B-A3B-4bit-text",
+        publisher: "mlx-community",
+        format: ModelFormat::MlxSafetensors,
+        subdir: None,
+        min_ram_gb: 32,
+        recommended_ram_gb: 48,
+        disk_gb: 31.3,
+        resident_gb: 19.4,
+        requires_ple_offload: true,
+        trust_remote_code: false,
+        default_engine: EngineKind::Omlx,
+        dflash2_draft: Some(DFLASH2_QWEN4_DRAFT),
+        license: "Apache-2.0",
+        use_case: "daily-agentic",
+        summary: "Zero-remote-code Qwen 4 MLX 4-bit (native 48-64 GB daily, tight 32 GB w/ PLE offload)",
+    },
+    CatalogEntry {
+        alias: "qwen4-oq4h",
+        repo_id: "Jundot/Qwen4-35B-A3B-oQ4h-mtp",
+        publisher: "Jundot",
+        format: ModelFormat::MlxSafetensors,
+        subdir: None,
+        min_ram_gb: 48,
+        recommended_ram_gb: 64,
+        disk_gb: 35.2,
+        resident_gb: 22.4,
+        requires_ple_offload: true,
+        trust_remote_code: true,
+        default_engine: EngineKind::Omlx,
+        dflash2_draft: Some(DFLASH2_QWEN4_DRAFT),
+        license: "Apache-2.0",
+        use_case: "daily-agentic",
+        summary: "64 GB daily personal-assistant leader (oQh v2 4-bit trellis, 131K ctx, opt-in trust_remote_code)",
+    },
+    CatalogEntry {
+        alias: "qwen4-gguf-iq3-v35",
+        repo_id: "unsloth/Qwen4-35B-A3B-GGUF",
+        publisher: "unsloth",
+        format: ModelFormat::Gguf,
+        subdir: Some("UD-IQ3_XXS"),
+        min_ram_gb: 32,
+        recommended_ram_gb: 32,
+        disk_gb: 28.8,
+        resident_gb: 16.8,
+        requires_ple_offload: true,
+        trust_remote_code: false,
+        default_engine: EngineKind::Splash,
+        dflash2_draft: Some(DFLASH2_QWEN4_DRAFT),
+        license: "Apache-2.0",
+        use_case: "daily-agentic",
+        summary: "32 GB Splash-M1 Dynamic v3.5 GGUF (UD-IQ3_XXS, zero remote code, DFlash2 ready)",
+    },
+    CatalogEntry {
+        alias: "qwen4-gguf-q4xl-v35",
+        repo_id: "unsloth/Qwen4-35B-A3B-GGUF",
+        publisher: "unsloth",
+        format: ModelFormat::Gguf,
+        subdir: Some("UD-Q4_K_XL"),
+        min_ram_gb: 48,
+        recommended_ram_gb: 64,
+        disk_gb: 36.6,
+        resident_gb: 24.8,
+        requires_ple_offload: true,
+        trust_remote_code: false,
+        default_engine: EngineKind::Splash,
+        dflash2_draft: Some(DFLASH2_QWEN4_DRAFT),
+        license: "Apache-2.0",
+        use_case: "daily-agentic",
+        summary: "64 GB Splash-M1 Dynamic v3.5 GGUF (UD-Q4_K_XL, zero remote code, DFlash2 ready)",
     },
     CatalogEntry {
         alias: "qwen4-gguf-q4",
@@ -160,7 +222,9 @@ const CURATED_CATALOG: &[CatalogEntry] = &[
         trust_remote_code: false,
         default_engine: EngineKind::Splash,
         dflash2_draft: Some(DFLASH2_QWEN4_DRAFT),
-        summary: "Best long-reasoning reliability with Splash + DFlash2 (tight on 32 GB, ideal 48 GB+)",
+        license: "Apache-2.0",
+        use_case: "daily-agentic",
+        summary: "Qwen 4 GGUF Q4_K_M with Splash + DFlash2 (tight on 32 GB, ideal 48 GB+)",
     },
     CatalogEntry {
         alias: "qwen4-gguf-iq4",
@@ -176,6 +240,8 @@ const CURATED_CATALOG: &[CatalogEntry] = &[
         trust_remote_code: false,
         default_engine: EngineKind::Splash,
         dflash2_draft: Some(DFLASH2_QWEN4_DRAFT),
+        license: "Apache-2.0",
+        use_case: "daily-agentic",
         summary: "32 GB Splash-M1 GGUF candidate (smaller than Q4_K_M, zero remote code)",
     },
     CatalogEntry {
@@ -192,7 +258,117 @@ const CURATED_CATALOG: &[CatalogEntry] = &[
         trust_remote_code: false,
         default_engine: EngineKind::Splash,
         dflash2_draft: Some(DFLASH2_QWEN4_DRAFT),
+        license: "Apache-2.0",
+        use_case: "long-context",
         summary: "32 GB Splash-M1 long-context GGUF candidate",
+    },
+    CatalogEntry {
+        alias: "muse-glimmer-1.5-30b",
+        repo_id: "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+        publisher: "meta-models",
+        format: ModelFormat::Gguf,
+        subdir: None,
+        min_ram_gb: 24,
+        recommended_ram_gb: 32,
+        disk_gb: 15.7,
+        resident_gb: 15.7,
+        requires_ple_offload: false,
+        trust_remote_code: false,
+        default_engine: EngineKind::Splash,
+        dflash2_draft: None,
+        license: "Apache-2.0",
+        use_case: "multimodal",
+        summary: "Fast Apache-2.0 daily assistant & multimodal 30B GGUF (15.7 GB Q4_K, zero remote code)",
+    },
+    CatalogEntry {
+        alias: "mistral5-nano-oq3e",
+        repo_id: "mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ3e-mtp",
+        publisher: "mlx-community",
+        format: ModelFormat::MlxSafetensors,
+        subdir: None,
+        min_ram_gb: 64,
+        recommended_ram_gb: 64,
+        disk_gb: 49.98,
+        resident_gb: 43.4,
+        requires_ple_offload: false,
+        trust_remote_code: false,
+        default_engine: EngineKind::Omlx,
+        dflash2_draft: None,
+        license: "Mistral 5 Ecosystem Open-Weight",
+        use_case: "daily-agentic",
+        summary: "64 GB Mistral 5 Nano Preview (95B/6.7B MoE, 1M native ctx, native oMLX 0.8.9, reasoning low/high/max)",
+    },
+    CatalogEntry {
+        alias: "mistral5-nano-iq3s",
+        repo_id: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+        publisher: "ISTA-DASLab",
+        format: ModelFormat::Gguf,
+        subdir: Some("IQ3_S"),
+        min_ram_gb: 64,
+        recommended_ram_gb: 64,
+        disk_gb: 39.97,
+        resident_gb: 39.97,
+        requires_ple_offload: false,
+        trust_remote_code: false,
+        default_engine: EngineKind::Splash,
+        dflash2_draft: None,
+        license: "Mistral 5 Ecosystem Open-Weight",
+        use_case: "daily-agentic",
+        summary: "64 GB Mistral 5 Nano Preview IQ3_S GGUF for Splash-M1 (0.64 GiB 128K INT8 KV)",
+    },
+    CatalogEntry {
+        alias: "mistral5-nano-iq3xxs",
+        repo_id: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+        publisher: "ISTA-DASLab",
+        format: ModelFormat::Gguf,
+        subdir: Some("IQ3_XXS"),
+        min_ram_gb: 64,
+        recommended_ram_gb: 64,
+        disk_gb: 37.01,
+        resident_gb: 37.01,
+        requires_ple_offload: false,
+        trust_remote_code: false,
+        default_engine: EngineKind::Splash,
+        dflash2_draft: None,
+        license: "Mistral 5 Ecosystem Open-Weight",
+        use_case: "long-context",
+        summary: "64 GB Mistral 5 Nano Preview IQ3_XXS GGUF for Splash-M1 with extra long-context headroom",
+    },
+    CatalogEntry {
+        alias: "ministral3-14b",
+        repo_id: "mlx-community/Ministral-3-14B-Instruct-2512-4bit",
+        publisher: "mlx-community",
+        format: ModelFormat::MlxSafetensors,
+        subdir: None,
+        min_ram_gb: 16,
+        recommended_ram_gb: 24,
+        disk_gb: 8.46,
+        resident_gb: 8.46,
+        requires_ple_offload: false,
+        trust_remote_code: false,
+        default_engine: EngineKind::Omlx,
+        dflash2_draft: None,
+        license: "Apache-2.0",
+        use_case: "daily-agentic",
+        summary: "Compact Apache-2.0 Mistral 14B daily assistant (16-32 GB Macs, fast tool calling)",
+    },
+    CatalogEntry {
+        alias: "ministral3-8b",
+        repo_id: "mlx-community/Ministral-3-8B-Instruct-2512-4bit",
+        publisher: "mlx-community",
+        format: ModelFormat::MlxSafetensors,
+        subdir: None,
+        min_ram_gb: 16,
+        recommended_ram_gb: 16,
+        disk_gb: 5.63,
+        resident_gb: 5.63,
+        requires_ple_offload: false,
+        trust_remote_code: false,
+        default_engine: EngineKind::Omlx,
+        dflash2_draft: None,
+        license: "Apache-2.0",
+        use_case: "daily-agentic",
+        summary: "Lightweight Apache-2.0 Mistral 8B daily assistant (16-24 GB Macs)",
     },
     CatalogEntry {
         alias: "qwen4-6bit",
@@ -208,23 +384,9 @@ const CURATED_CATALOG: &[CatalogEntry] = &[
         trust_remote_code: false,
         default_engine: EngineKind::Omlx,
         dflash2_draft: Some(DFLASH2_QWEN4_DRAFT),
+        license: "Apache-2.0",
+        use_case: "daily-agentic",
         summary: "High-precision Qwen 4 MLX 6-bit for 64 GB+ Macs",
-    },
-    CatalogEntry {
-        alias: "qwen4-oq4h",
-        repo_id: "Jundot/Qwen4-35B-A3B-oQ4h-mtp",
-        publisher: "Jundot",
-        format: ModelFormat::MlxSafetensors,
-        subdir: None,
-        min_ram_gb: 48,
-        recommended_ram_gb: 48,
-        disk_gb: 35.2,
-        resident_gb: 22.4,
-        requires_ple_offload: true,
-        trust_remote_code: true,
-        default_engine: EngineKind::Omlx,
-        dflash2_draft: Some(DFLASH2_QWEN4_DRAFT),
-        summary: "Qwen 4 oQh v2 4-bit trellis for 48 GB+ Macs (opt-in trust_remote_code)",
     },
     CatalogEntry {
         alias: "qwen4-8bit",
@@ -240,7 +402,9 @@ const CURATED_CATALOG: &[CatalogEntry] = &[
         trust_remote_code: false,
         default_engine: EngineKind::Omlx,
         dflash2_draft: Some(DFLASH2_QWEN4_DRAFT),
-        summary: "Near-lossless Qwen 4 MLX 8-bit for 96–128 GB Macs",
+        license: "Apache-2.0",
+        use_case: "daily-agentic",
+        summary: "Near-lossless Qwen 4 MLX 8-bit for 96-128 GB Macs",
     },
     CatalogEntry {
         alias: "qwen36-35b",
@@ -256,7 +420,9 @@ const CURATED_CATALOG: &[CatalogEntry] = &[
         trust_remote_code: false,
         default_engine: EngineKind::Omlx,
         dflash2_draft: None,
-        summary: "32 GB zero-offload everyday MoE (no 12 GB PLE table; ~35–70 tok/s native)",
+        license: "Apache-2.0",
+        use_case: "daily-agentic",
+        summary: "32 GB zero-offload everyday MoE (no 12 GB PLE table; ~35-70 tok/s native)",
     },
     CatalogEntry {
         alias: "qwen38-27b",
@@ -272,7 +438,9 @@ const CURATED_CATALOG: &[CatalogEntry] = &[
         trust_remote_code: false,
         default_engine: EngineKind::Omlx,
         dflash2_draft: None,
-        summary: "24–32 GB dense high-reasoning fallback",
+        license: "Apache-2.0",
+        use_case: "daily-agentic",
+        summary: "24-32 GB dense high-reasoning fallback",
     },
     CatalogEntry {
         alias: "qwen35-9b",
@@ -288,7 +456,9 @@ const CURATED_CATALOG: &[CatalogEntry] = &[
         trust_remote_code: false,
         default_engine: EngineKind::Omlx,
         dflash2_draft: None,
-        summary: "16–24 GB fast everyday model",
+        license: "Apache-2.0",
+        use_case: "daily-agentic",
+        summary: "16-24 GB fast everyday model",
     },
     CatalogEntry {
         alias: "qwen35-4b",
@@ -304,7 +474,27 @@ const CURATED_CATALOG: &[CatalogEntry] = &[
         trust_remote_code: false,
         default_engine: EngineKind::Omlx,
         dflash2_draft: None,
+        license: "Apache-2.0",
+        use_case: "daily-agentic",
         summary: "16 GB ultra-light / smoke-test model",
+    },
+    CatalogEntry {
+        alias: "devstral-small-2",
+        repo_id: "mlx-community/Devstral-Small-2-24B-Instruct-2512-4bit",
+        publisher: "mlx-community",
+        format: ModelFormat::MlxSafetensors,
+        subdir: None,
+        min_ram_gb: 24,
+        recommended_ram_gb: 32,
+        disk_gb: 15.1,
+        resident_gb: 15.1,
+        requires_ple_offload: false,
+        trust_remote_code: false,
+        default_engine: EngineKind::Omlx,
+        dflash2_draft: None,
+        license: "Apache-2.0",
+        use_case: "coding-optional",
+        summary: "Optional coding-focused Mistral 24B model (not recommended as daily personal-assistant default)",
     },
     CatalogEntry {
         alias: "qwen3-coder-next",
@@ -320,7 +510,9 @@ const CURATED_CATALOG: &[CatalogEntry] = &[
         trust_remote_code: false,
         default_engine: EngineKind::Omlx,
         dflash2_draft: None,
-        summary: "64 GB+ dedicated coding MoE (80B / 3B active)",
+        license: "Apache-2.0",
+        use_case: "coding-optional",
+        summary: "Optional 64 GB+ dedicated coding MoE (80B / 3B active; not a daily personal-assistant default)",
     },
 ];
 
@@ -366,12 +558,14 @@ pub fn find_catalog_entry(alias_or_repo: &str) -> Option<&'static CatalogEntry> 
 pub fn recommend_for_ram(ram_gb: u64) -> &'static CatalogEntry {
     let target_alias = if ram_gb < 16 {
         "qwen35-4b"
-    } else if ram_gb <= 24 {
+    } else if ram_gb < 24 {
         "qwen35-9b"
-    } else if ram_gb < 64 {
-        "qwen4-4bit"
+    } else if ram_gb < 32 {
+        "ministral3-14b"
+    } else if ram_gb < 48 {
+        "qwen4-oq3h"
     } else if ram_gb < 96 {
-        "qwen4-6bit"
+        "qwen4-oq4h"
     } else {
         "qwen4-8bit"
     };
@@ -426,33 +620,45 @@ mod tests {
 
     #[test]
     fn catalog_lookup_supports_alias_repo_subdir_and_url() {
-        assert_eq!(curated_catalog().len(), 14);
+        assert_eq!(curated_catalog().len(), 23);
 
         let entry = find_catalog_entry("qwen4-4bit").expect("alias lookup");
         assert_eq!(entry.repo_id, "mlx-community/Qwen4-35B-A3B-4bit-text");
         assert!(entry.requires_ple_offload);
         assert!(!entry.trust_remote_code);
 
+        let q3 = find_catalog_entry("qwen4-3bit").expect("qwen4-3bit");
+        assert!((q3.resident_gb - 15.3).abs() < 0.01);
+
         let by_repo = find_catalog_entry("https://huggingface.co/Jundot/Qwen4-35B-A3B-oQ3h-mtp/")
             .expect("url lookup");
         assert_eq!(by_repo.alias, "qwen4-oq3h");
         assert!(by_repo.trust_remote_code);
 
-        let by_subdir =
-            find_catalog_entry("unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS").expect("gguf subdir lookup");
-        assert_eq!(by_subdir.alias, "qwen4-gguf-iq4");
+        let by_subdir = find_catalog_entry("unsloth/Qwen4-35B-A3B-GGUF:UD-IQ3_XXS")
+            .expect("gguf subdir lookup");
+        assert_eq!(by_subdir.alias, "qwen4-gguf-iq3-v35");
         assert_eq!(by_subdir.format, ModelFormat::Gguf);
-        assert_eq!(by_subdir.subdir, Some("UD-IQ4_XS"));
+        assert_eq!(by_subdir.subdir, Some("UD-IQ3_XXS"));
+
+        let mistral = find_catalog_entry("mistral5-nano-oq3e").expect("mistral5");
+        assert_eq!(mistral.license, "Mistral 5 Ecosystem Open-Weight");
+        assert_eq!(mistral.use_case, "daily-agentic");
+
+        // Ensure broken Mistral Small 3.2 2506 template is never present.
+        assert!(
+            find_catalog_entry("mlx-community/Mistral-Small-3.2-24B-Instruct-2506-4bit").is_none()
+        );
     }
 
     #[test]
     fn ram_recommendations_match_tiers() {
         assert_eq!(recommend_for_ram(8).alias, "qwen35-4b");
         assert_eq!(recommend_for_ram(16).alias, "qwen35-9b");
-        assert_eq!(recommend_for_ram(24).alias, "qwen35-9b");
-        assert_eq!(recommend_for_ram(32).alias, "qwen4-4bit");
-        assert_eq!(recommend_for_ram(48).alias, "qwen4-4bit");
-        assert_eq!(recommend_for_ram(64).alias, "qwen4-6bit");
+        assert_eq!(recommend_for_ram(24).alias, "ministral3-14b");
+        assert_eq!(recommend_for_ram(32).alias, "qwen4-oq3h");
+        assert_eq!(recommend_for_ram(48).alias, "qwen4-oq4h");
+        assert_eq!(recommend_for_ram(64).alias, "qwen4-oq4h");
         assert_eq!(recommend_for_ram(128).alias, "qwen4-8bit");
     }
 }

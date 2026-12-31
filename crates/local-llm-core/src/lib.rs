@@ -26,8 +26,8 @@ pub use error::{CoreError, CoreResult};
 pub use paths::{AppPaths, LAUNCH_AGENT_LABEL, LAUNCH_AGENT_PLIST_NAME};
 pub use profiles::{ModelProfile, ProfileStore, builtin_profiles};
 pub use protocol::{ControlRequest, ControlResponse, ServiceStatusSnapshot};
-pub use safetensors::{PleInspection, inspect_model_dir};
+pub use safetensors::{GgufInspection, PleInspection, inspect_gguf_header, inspect_model_dir};
 pub use state::{
-    AuthStore, InstalledModel, ModelsRegistry, RuntimeState, UpdateJournal, generate_api_key,
-    hash_token,
+    AuthStore, InstalledModel, ModelFamily, ModelsRegistry, ReasoningCapability, RuntimeState,
+    UpdateJournal, classify_model_family, generate_api_key, hash_token,
 };
