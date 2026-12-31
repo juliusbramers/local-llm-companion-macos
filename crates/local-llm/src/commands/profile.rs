@@ -212,6 +212,12 @@ async fn run_use(ctx: &CommandContext, name: &str) -> Result<()> {
         reconciled_settings.trust_remote_code = installed.trust_remote_code;
     }
 
+    if reconciled_settings.engine == local_llm_core::EngineKind::Splash
+        && reconciled_settings.draft_model.as_deref() == Some(local_llm_core::DFLASH2_QWEN4_DRAFT)
+    {
+        let _ = crate::commands::model::ensure_dflash2_draft(ctx).await?;
+    }
+
     cfg.active_profile = Some(profile.name.clone());
     cfg.model_settings
         .insert(target_model.clone(), reconciled_settings);

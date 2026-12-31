@@ -80,6 +80,10 @@ fn render_wrapper_script(exec_cmd: &str, is_python: bool, bounded_prefill: bool)
     script.push_str("export DO_NOT_TRACK=1\n");
 
     if bounded_prefill {
+        script.push_str("export SPLASH_PREFILL_BOUND_MS=\"${SPLASH_PREFILL_BOUND_MS:-2000}\"\n");
+        script.push_str(
+            "export SPLASH_PREFILL_BOUND_SCOPE=\"${SPLASH_PREFILL_BOUND_SCOPE:-buffer}\"\n",
+        );
         script.push_str(
             "has_prefill_mode=0\n\
              for arg in \"$@\"; do\n\
@@ -87,10 +91,10 @@ fn render_wrapper_script(exec_cmd: &str, is_python: bool, bounded_prefill: bool)
                  --prefill-mode|--prefill-mode=*) has_prefill_mode=1 ;;\n\
                esac\n\
              done\n\
-             if [ \"$has_prefill_mode\" -eq 0 ]; then\n",
+             if [ \"${1:-}\" = \"serve\" ] && [ \"$has_prefill_mode\" -eq 0 ]; then\n",
         );
         script.push_str(&format!(
-            "  exec {exec_cmd} --prefill-mode bounded --prefill-bound-ms 2000 --prefill-bound-scope buffer \"$@\"\n"
+            "  exec {exec_cmd} \"$@\" --prefill-mode bounded --prefill-bound-ms 2000 --prefill-bound-scope buffer\n"
         ));
         script.push_str(&format!("else\n  exec {exec_cmd} \"$@\"\nfi\n"));
     } else {
@@ -122,7 +126,12 @@ fn find_python_launcher(roots: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
         ".venv/bin/python3",
         "bin/python3",
     ];
-    let launcher_rel_candidates = ["launcher.py", "splash/launcher.py", "src/launcher.py"];
+    let launcher_rel_candidates = [
+        "install/launcher.py",
+        "launcher.py",
+        "splash/launcher.py",
+        "src/launcher.py",
+    ];
 
     for root in roots {
         let launcher = launcher_rel_candidates
@@ -146,7 +155,13 @@ fn find_python_launcher(roots: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
 }
 
 fn find_native_binary(roots: &[PathBuf], wrapper_path: &Path) -> Option<PathBuf> {
-    let candidates = ["splash", "splash-m1", "bin/splash", "bin/splash-m1"];
+    let candidates = [
+        "engine/splash",
+        "splash",
+        "splash-m1",
+        "bin/splash",
+        "bin/splash-m1",
+    ];
     for root in roots {
         for rel in &candidates {
             let candidate = root.join(rel);

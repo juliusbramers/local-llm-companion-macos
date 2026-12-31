@@ -176,6 +176,8 @@ pub struct GatewayConfig {
     pub upstream_base_url: String,
     pub internal_inference_key: String,
     pub active_model_id: String,
+    /// Upstream engine model ID (equals `active_model_id` for MLX; GGUF stem for GGUF).
+    pub upstream_model_id: String,
     pub context_length: u32,
     pub max_tokens: u32,
     pub family: ModelFamily,
@@ -387,6 +389,15 @@ pub fn rewrite_chat_request(
 
     let effective_max = requested_max.map_or(cap, |v| v.min(cap));
     obj.insert("max_tokens".to_string(), Value::from(effective_max));
+
+    // Translate client-facing model alias (e.g. `qwen4-gguf-iq3-v35`) to the upstream
+    // engine's discovered model ID (e.g. `Qwen4-35B-A3B-UD-IQ3_XXS`) when they differ.
+    if !cfg.upstream_model_id.is_empty() && cfg.upstream_model_id != cfg.active_model_id {
+        obj.insert(
+            "model".to_string(),
+            Value::String(cfg.upstream_model_id.clone()),
+        );
+    }
 
     match cfg.reasoning_capability {
         ReasoningCapability::Qwen4Enum => {
@@ -1321,6 +1332,7 @@ mod tests {
             upstream_base_url: upstream_url,
             internal_inference_key: "internal-secret".to_string(),
             active_model_id: "qwen4-35b-a3b".to_string(),
+            upstream_model_id: "qwen4-35b-a3b".to_string(),
             context_length: 65_536,
             max_tokens: 4_096,
             family: ModelFamily::Qwen4,

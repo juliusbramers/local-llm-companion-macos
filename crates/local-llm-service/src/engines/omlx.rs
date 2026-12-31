@@ -82,6 +82,51 @@ pub struct OmlxLaunchPlan {
     pub engine_port: u16,
     pub internal_inference_key: String,
     pub active_model_alias: String,
+    /// The model ID that oMLX itself discovers (directory name for MLX, GGUF stem for GGUF).
+    pub upstream_model_id: String,
+}
+
+/// Infers the exact model identifier oMLX's `model_discovery` will register for `model`.
+///
+/// For MLX safetensors directories, oMLX uses the staged directory name (`model.id`).
+/// For GGUF models, oMLX uses the `.gguf` filename stem with any `-00001-of-0000N` shard suffix stripped.
+pub fn infer_omlx_model_name(model: &InstalledModel) -> String {
+    if model.format != local_llm_core::ModelFormat::Gguf {
+        return model.id.clone();
+    }
+    let Ok(entries) = fs::read_dir(&model.local_dir) else {
+        return model.id.clone();
+    };
+    let mut gguf_names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.to_ascii_lowercase().ends_with(".gguf").then_some(name)
+        })
+        .collect();
+    gguf_names.sort();
+    let Some(first) = gguf_names.first() else {
+        return model.id.clone();
+    };
+    let stem = first
+        .strip_suffix(".gguf")
+        .or_else(|| first.strip_suffix(".GGUF"))
+        .unwrap_or(first);
+    strip_gguf_shard_suffix(stem).to_string()
+}
+
+fn strip_gguf_shard_suffix(stem: &str) -> &str {
+    // Strip trailing `-00001-of-00002` style multi-shard suffix.
+    if let Some((prefix, rest)) = stem.rsplit_once("-of-")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && let Some((base, shard_idx)) = prefix.rsplit_once('-')
+        && !shard_idx.is_empty()
+        && shard_idx.bytes().all(|b| b.is_ascii_digit())
+    {
+        return base;
+    }
+    stem
 }
 
 impl fmt::Debug for OmlxLaunchPlan {
@@ -411,8 +456,13 @@ pub fn build_launch_plan(
     );
     write_json_atomic(&engine_data_dir.join("settings.json"), &global_settings)?;
 
-    let model_settings =
-        render_model_settings(&model.id, settings, model.has_ple_tensors, draft_dir);
+    let upstream_model_id = infer_omlx_model_name(model);
+    let model_settings = render_model_settings(
+        &upstream_model_id,
+        settings,
+        model.has_ple_tensors,
+        draft_dir,
+    );
     write_json_atomic(
         &engine_data_dir.join("model_settings.json"),
         &model_settings,
@@ -457,6 +507,7 @@ pub fn build_launch_plan(
         engine_port: config.engine_port,
         internal_inference_key: creds.inference_key,
         active_model_alias: model.id.clone(),
+        upstream_model_id,
     })
 }
 

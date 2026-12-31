@@ -47,6 +47,7 @@ pub struct EngineLaunchSpec {
     pub engine_port: u16,
     pub internal_inference_key: String,
     pub active_model_id: String,
+    pub upstream_model_id: String,
     pub context_length: u32,
     pub max_tokens: u32,
     pub family: local_llm_core::ModelFamily,
@@ -379,12 +380,12 @@ impl Supervisor {
         let upstream_url = format!("http://127.0.0.1:{}", spec.engine_port);
         wait_for_engine_ready(&upstream_url, self.config.ready_timeout).await?;
 
-        run_smoke_probe(
-            &upstream_url,
-            &spec.internal_inference_key,
-            &spec.active_model_id,
-        )
-        .await
+        let probe_model = if spec.upstream_model_id.is_empty() {
+            &spec.active_model_id
+        } else {
+            &spec.upstream_model_id
+        };
+        run_smoke_probe(&upstream_url, &spec.internal_inference_key, probe_model).await
     }
 
     async fn run_event_loop(
@@ -565,6 +566,7 @@ impl Supervisor {
                         engine_port: plan.engine_port,
                         internal_inference_key: plan.internal_inference_key.clone(),
                         active_model_id: plan.active_model_alias.clone(),
+                        upstream_model_id: plan.upstream_model_id.clone(),
                         context_length: settings.context_length,
                         max_tokens: settings.max_tokens,
                         family,
@@ -576,6 +578,7 @@ impl Supervisor {
                         upstream_base_url: format!("http://127.0.0.1:{}", plan.engine_port),
                         internal_inference_key: plan.internal_inference_key,
                         active_model_id: plan.active_model_alias,
+                        upstream_model_id: plan.upstream_model_id,
                         context_length: settings.context_length,
                         max_tokens: settings.max_tokens,
                         family,
@@ -894,10 +897,15 @@ impl ControlHandler for SupervisorControlHandler {
     fn smoke_probe(&self) -> BoxFuture<'_, ServiceResult<String>> {
         Box::pin(async move {
             let cfg = self.gateway_state.config_snapshot()?;
+            let probe_model = if cfg.upstream_model_id.is_empty() {
+                &cfg.active_model_id
+            } else {
+                &cfg.upstream_model_id
+            };
             let result = run_smoke_probe(
                 &cfg.upstream_base_url,
                 &cfg.internal_inference_key,
-                &cfg.active_model_id,
+                probe_model,
             )
             .await?;
             Ok(result.message)
@@ -1045,6 +1053,7 @@ mod tests {
             upstream_base_url: "http://127.0.0.1:8788".to_string(),
             internal_inference_key: "internal".to_string(),
             active_model_id: "qwen4-35b-a3b".to_string(),
+            upstream_model_id: "qwen4-35b-a3b".to_string(),
             context_length: 65_536,
             max_tokens: 4_096,
             family: local_llm_core::ModelFamily::Qwen4,
