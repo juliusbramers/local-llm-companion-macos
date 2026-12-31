@@ -9,7 +9,7 @@ use local_llm_core::{
 };
 use local_llm_macos::SleepAssertion;
 use local_llm_service::engines::build_launch_plan;
-use local_llm_service::gateway::{ActiveKeyState, GatewayConfig, GatewayState};
+use local_llm_service::gateway::{ActiveKeyState, AvailableModelInfo, GatewayConfig, GatewayState};
 use local_llm_service::supervisor::{
     EngineLaunchSpec, Supervisor, SupervisorConfig, validate_bind_addr,
 };
@@ -119,6 +119,18 @@ pub async fn run(ctx: &CommandContext) -> Result<()> {
     let auth_state = ActiveKeyState::from_store(Some(&auth_store))?;
     let per_request_sleep =
         config.prevent_sleep && config.sleep_assertion_mode == SleepAssertionMode::OnDemand;
+    let available_models = registry
+        .list()
+        .into_iter()
+        .map(|m| {
+            let s = config.settings_for(&m.id);
+            AvailableModelInfo {
+                id: m.id.clone(),
+                context_length: s.context_length,
+                max_tokens: s.max_tokens,
+            }
+        })
+        .collect();
     let gateway_config = GatewayConfig {
         upstream_base_url: format!("http://127.0.0.1:{}", plan.engine_port),
         internal_inference_key: plan.internal_inference_key,
@@ -135,6 +147,7 @@ pub async fn run(ctx: &CommandContext) -> Result<()> {
         stream_idle_timeout_secs: config.stream_idle_timeout_secs,
         queue_wait_timeout_secs: config.queue_wait_timeout_secs,
         prevent_sleep: per_request_sleep,
+        available_models,
     };
     let gateway_state = Arc::new(GatewayState::new(auth_state, gateway_config)?);
 

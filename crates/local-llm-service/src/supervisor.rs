@@ -24,7 +24,8 @@ use crate::control::{BoxFuture, ControlHandler, spawn_control_server_with_shutdo
 use crate::engines::build_launch_plan;
 use crate::error::{ServiceError, ServiceResult};
 use crate::gateway::{
-    GatewayConfig, GatewayState, MemoryGuardPolicy, SupervisorState, build_gateway_router,
+    AvailableModelInfo, GatewayConfig, GatewayState, MemoryGuardPolicy, ModelSwitcher,
+    SupervisorState, build_gateway_router,
 };
 
 const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(360);
@@ -290,6 +291,9 @@ impl Supervisor {
         info!(bind = %actual_bind, "gateway TCP listener bound");
 
         let (switch_tx, mut switch_rx) = mpsc::channel::<SwitchModelCommand>(4);
+        gateway_state.set_model_switcher(Arc::new(SupervisorModelSwitcher {
+            switch_tx: switch_tx.clone(),
+        }));
         let started_at = Instant::now();
         let control_handler = Arc::new(SupervisorControlHandler {
             paths: self.config.paths.clone(),
@@ -574,6 +578,18 @@ impl Supervisor {
                         thinking_enabled,
                         engine_log_path: self.config.paths.engine_log(),
                     };
+                    let available_models = registry
+                        .list()
+                        .into_iter()
+                        .map(|m| {
+                            let s = app_cfg.settings_for(&m.id);
+                            AvailableModelInfo {
+                                id: m.id.clone(),
+                                context_length: s.context_length,
+                                max_tokens: s.max_tokens,
+                            }
+                        })
+                        .collect();
                     let next_gw = GatewayConfig {
                         upstream_base_url: format!("http://127.0.0.1:{}", plan.engine_port),
                         internal_inference_key: plan.internal_inference_key,
@@ -590,6 +606,7 @@ impl Supervisor {
                         stream_idle_timeout_secs: app_cfg.stream_idle_timeout_secs,
                         queue_wait_timeout_secs: app_cfg.queue_wait_timeout_secs,
                         prevent_sleep: app_cfg.prevent_sleep,
+                        available_models,
                     };
                     match self.start_and_verify_engine(&next_spec).await {
                         Ok(probe) => Ok((next_spec, next_gw, probe)),
@@ -601,6 +618,13 @@ impl Supervisor {
 
         match switch_res {
             Ok((next_spec, next_gw, probe)) => {
+                // Persist active_model in config.toml so restarts preserve the switched model.
+                let mut updated_cfg = app_cfg;
+                updated_cfg.active_model = Some(installed.id.clone());
+                if let Err(save_err) = updated_cfg.save(&self.config.paths.config_file()) {
+                    warn!(error = %save_err, "failed persisting active_model after live switch");
+                }
+                self.config.engine_kind = settings.engine;
                 self.config.gateway_state.update_config(next_gw)?;
                 self.current_spec = Some(next_spec);
                 self.config
@@ -817,6 +841,30 @@ fn spawn_memory_guard_monitor(
             }
         }
     })
+}
+
+struct SupervisorModelSwitcher {
+    switch_tx: mpsc::Sender<SwitchModelCommand>,
+}
+
+impl ModelSwitcher for SupervisorModelSwitcher {
+    fn switch_model(&self, model_id: String) -> BoxFuture<'_, ServiceResult<String>> {
+        Box::pin(async move {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            self.switch_tx
+                .send(SwitchModelCommand {
+                    model_id,
+                    reply: reply_tx,
+                })
+                .await
+                .map_err(|_| {
+                    ServiceError::Control("supervisor switch channel closed".to_string())
+                })?;
+            reply_rx.await.map_err(|_| {
+                ServiceError::Control("supervisor dropped switch reply channel".to_string())
+            })?
+        })
+    }
 }
 
 struct SupervisorControlHandler {
@@ -1065,6 +1113,7 @@ mod tests {
             stream_idle_timeout_secs: 30,
             queue_wait_timeout_secs: 30,
             prevent_sleep: false,
+            available_models: Vec::new(),
         };
         let gw_state = Arc::new(GatewayState::new(auth, gw_cfg).expect("gw state"));
 

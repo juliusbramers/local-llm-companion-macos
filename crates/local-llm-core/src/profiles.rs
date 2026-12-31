@@ -129,7 +129,7 @@ pub fn builtin_profiles() -> Vec<ModelProfile> {
         },
         ModelProfile {
             name: "qwen4-fast".to_string(),
-            description: "High-speed Qwen 4 GGUF profile via Splash / splash-m1 with int8 KV and DFlash2 speculative decoding".to_string(),
+            description: "High-speed Qwen 4 GGUF profile via Splash / splash-m1 with int8 KV, DFlash2 speculative decoding, and client-controlled reasoning".to_string(),
             builtin: true,
             model_alias: Some("qwen4-gguf-iq3-v35".to_string()),
             settings: ModelSettings {
@@ -144,7 +144,7 @@ pub fn builtin_profiles() -> Vec<ModelProfile> {
                 hot_cache_mb: 512,
                 ssd_prefix_cache: true,
                 prefill_step_size: None,
-                thinking: ThinkingMode::Off,
+                thinking: ThinkingMode::Auto,
                 temperature: 0.7,
                 top_p: 0.8,
                 top_k: Some(20),

@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -170,6 +171,25 @@ impl MemoryGuardPolicy {
     }
 }
 
+/// Metadata for an installed model advertised by `/v1/models` and eligible for
+/// on-demand auto-switching when requested by a client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvailableModelInfo {
+    pub id: String,
+    pub context_length: u32,
+    pub max_tokens: u32,
+}
+
+/// Callback implemented by [`crate::supervisor::Supervisor`] so the gateway can
+/// trigger a live drain + engine reload when a client requests a different
+/// installed model.
+pub trait ModelSwitcher: Send + Sync {
+    fn switch_model(
+        &self,
+        model_id: String,
+    ) -> Pin<Box<dyn Future<Output = ServiceResult<String>> + Send + '_>>;
+}
+
 /// Dynamic gateway proxy configuration, swappable at runtime on model switches.
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
@@ -189,6 +209,8 @@ pub struct GatewayConfig {
     pub stream_idle_timeout_secs: u64,
     pub queue_wait_timeout_secs: u64,
     pub prevent_sleep: bool,
+    /// All locally installed models eligible for `/v1/models` discovery and auto-switching.
+    pub available_models: Vec<AvailableModelInfo>,
 }
 
 /// Shared runtime state for the OpenAI-compatible HTTP gateway.
@@ -203,6 +225,8 @@ pub struct GatewayState {
     supervisor_state: RwLock<SupervisorState>,
     memory_guard_tx: watch::Sender<MemoryGuardState>,
     memory_guard_rx: watch::Receiver<MemoryGuardState>,
+    model_switcher: RwLock<Option<Arc<dyn ModelSwitcher>>>,
+    switch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl GatewayState {
@@ -232,7 +256,19 @@ impl GatewayState {
             supervisor_state: RwLock::new(SupervisorState::Ready),
             memory_guard_tx,
             memory_guard_rx,
+            model_switcher: RwLock::new(None),
+            switch_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+
+    pub fn set_model_switcher(&self, switcher: Arc<dyn ModelSwitcher>) {
+        if let Ok(mut guard) = self.model_switcher.write() {
+            *guard = Some(switcher);
+        }
+    }
+
+    fn model_switcher(&self) -> Option<Arc<dyn ModelSwitcher>> {
+        self.model_switcher.read().ok().and_then(|g| g.clone())
     }
 
     pub fn auth(&self) -> &ActiveKeyState {
@@ -446,6 +482,10 @@ pub fn rewrite_chat_request(
                         "reasoning_effort".to_string(),
                         Value::String(normalized.to_string()),
                     );
+                    kwargs_obj.insert(
+                        "enable_thinking".to_string(),
+                        Value::Bool(normalized != "off"),
+                    );
                 }
             } else {
                 obj.remove("reasoning_effort");
@@ -627,11 +667,19 @@ async fn list_models_handler(
         }
     };
 
-    let data = if cfg.active_model_id.is_empty() {
-        Vec::new()
-    } else {
-        vec![model_object(&cfg)]
-    };
+    let mut data = Vec::new();
+    if !cfg.active_model_id.is_empty() {
+        data.push(model_object_from(
+            &cfg.active_model_id,
+            cfg.context_length,
+            cfg.max_tokens,
+        ));
+    }
+    for m in &cfg.available_models {
+        if m.id != cfg.active_model_id {
+            data.push(model_object_from(&m.id, m.context_length, m.max_tokens));
+        }
+    }
 
     log_request("/v1/models", StatusCode::OK, Some(&key_id), started);
     (
@@ -676,7 +724,26 @@ async fn get_model_handler(
 
     if !cfg.active_model_id.is_empty() && id == cfg.active_model_id {
         log_request("/v1/models/{id}", StatusCode::OK, Some(&key_id), started);
-        (StatusCode::OK, Json(model_object(&cfg))).into_response()
+        (
+            StatusCode::OK,
+            Json(model_object_from(
+                &cfg.active_model_id,
+                cfg.context_length,
+                cfg.max_tokens,
+            )),
+        )
+            .into_response()
+    } else if let Some(avail) = cfg.available_models.iter().find(|m| m.id == id) {
+        log_request("/v1/models/{id}", StatusCode::OK, Some(&key_id), started);
+        (
+            StatusCode::OK,
+            Json(model_object_from(
+                &avail.id,
+                avail.context_length,
+                avail.max_tokens,
+            )),
+        )
+            .into_response()
     } else {
         log_request(
             "/v1/models/{id}",
@@ -753,17 +820,7 @@ async fn proxy_inference_request(
         return unauthorized_response();
     };
 
-    if !state.is_admitting() {
-        log_request(
-            route,
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some(&key_id),
-            started,
-        );
-        return service_unavailable_response("service is starting or draining");
-    }
-
-    let cfg = match state.config_snapshot() {
+    let mut cfg = match state.config_snapshot() {
         Ok(c) => c,
         Err(err) => {
             log_request(
@@ -781,6 +838,76 @@ async fn proxy_inference_request(
             );
         }
     };
+
+    // Autonomous on-demand model switching: if the client explicitly requests a different
+    // locally installed model, serialize via `switch_lock`, reload the engine cleanly, and
+    // proceed with the request seamlessly.
+    if let Some(requested_model) = extract_requested_model(&body)
+        && requested_model != cfg.active_model_id
+        && requested_model != cfg.upstream_model_id
+        && cfg.available_models.iter().any(|m| m.id == requested_model)
+        && let Some(switcher) = state.model_switcher()
+    {
+        let _switch_guard = state.switch_lock.lock().await;
+        // Re-check after acquiring lock in case an earlier request already switched.
+        if let Ok(latest_cfg) = state.config_snapshot() {
+            cfg = latest_cfg;
+        }
+        if requested_model != cfg.active_model_id && requested_model != cfg.upstream_model_id {
+            info!(
+                from = %cfg.active_model_id,
+                to = %requested_model,
+                key_id = %key_id,
+                "auto-switching model on client request"
+            );
+            match switcher.switch_model(requested_model.clone()).await {
+                Ok(_) => match state.config_snapshot() {
+                    Ok(updated) => cfg = updated,
+                    Err(err) => {
+                        log_request(
+                            route,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Some(&key_id),
+                            started,
+                        );
+                        return openai_error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &err.to_string(),
+                            "server_error",
+                            None,
+                            Some("internal_error"),
+                        );
+                    }
+                },
+                Err(err) => {
+                    warn!(
+                        to = %requested_model,
+                        error = %err,
+                        "on-demand model auto-switch failed"
+                    );
+                    log_request(
+                        route,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Some(&key_id),
+                        started,
+                    );
+                    return service_unavailable_response(&format!(
+                        "failed to switch to model '{requested_model}': {err}"
+                    ));
+                }
+            }
+        }
+    }
+
+    if !state.is_admitting() {
+        log_request(
+            route,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(&key_id),
+            started,
+        );
+        return service_unavailable_response("service is starting or draining");
+    }
 
     let outbound_body: Vec<u8> = if apply_chat_rewrite {
         match rewrite_chat_request(&body, &cfg) {
@@ -954,14 +1081,23 @@ fn authenticate(state: &GatewayState, headers: &HeaderMap) -> Option<String> {
     state.auth().verify_header(header_val)
 }
 
-fn model_object(cfg: &GatewayConfig) -> Value {
+fn extract_requested_model(body: &[u8]) -> Option<String> {
+    let val: Value = serde_json::from_slice(body).ok()?;
+    val.get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn model_object_from(id: &str, context_length: u32, max_tokens: u32) -> Value {
     json!({
-        "id": cfg.active_model_id,
+        "id": id,
         "object": "model",
         "created": 0,
         "owned_by": "local-llm",
-        "context_length": cfg.context_length,
-        "max_output_tokens": cfg.max_tokens,
+        "context_length": context_length,
+        "max_output_tokens": max_tokens,
     })
 }
 
@@ -1344,6 +1480,7 @@ mod tests {
             stream_idle_timeout_secs: 30,
             queue_wait_timeout_secs: 30,
             prevent_sleep: false,
+            available_models: Vec::new(),
         }
     }
 
@@ -1983,5 +2120,107 @@ mod tests {
             .await
             .expect("warn short");
         assert_eq!(warn_short.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn auto_switch_triggers_when_different_installed_model_is_requested() {
+        let seen_model = Arc::new(RwLock::new(String::new()));
+        let seen_clone = Arc::clone(&seen_model);
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: Bytes| {
+                let seen = Arc::clone(&seen_clone);
+                async move {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&body)
+                        && let Some(m) = v.get("model").and_then(Value::as_str)
+                        && let Ok(mut guard) = seen.write()
+                    {
+                        *guard = m.to_string();
+                    }
+                    Json(json!({"choices": [{"message": {"content": "switched ok"}}]}))
+                }
+            }),
+        );
+        let upstream_url = spawn_router(upstream).await;
+
+        let (raw_key, store) = generate_api_key();
+        let auth = ActiveKeyState::from_store(Some(&store)).expect("auth");
+        let mut cfg = test_gateway_config(upstream_url);
+        cfg.active_model_id = "qwen4-gguf-iq3-v35".to_string();
+        cfg.upstream_model_id = "Qwen4-35B-A3B-UD-IQ3_XXS".to_string();
+        cfg.available_models = vec![
+            AvailableModelInfo {
+                id: "qwen4-gguf-iq3-v35".to_string(),
+                context_length: 65_536,
+                max_tokens: 8_192,
+            },
+            AvailableModelInfo {
+                id: "qwen4-oq3h".to_string(),
+                context_length: 114_688,
+                max_tokens: 8_192,
+            },
+        ];
+
+        let state = Arc::new(GatewayState::new(auth, cfg).expect("state"));
+        let switch_count = Arc::new(AtomicUsize::new(0));
+
+        struct MockSwitcher {
+            state: Arc<GatewayState>,
+            count: Arc<AtomicUsize>,
+        }
+        impl ModelSwitcher for MockSwitcher {
+            fn switch_model(
+                &self,
+                model_id: String,
+            ) -> Pin<Box<dyn Future<Output = ServiceResult<String>> + Send + '_>> {
+                Box::pin(async move {
+                    self.count.fetch_add(1, Ordering::SeqCst);
+                    let mut c = self.state.config_snapshot()?;
+                    c.active_model_id = model_id.clone();
+                    c.upstream_model_id = model_id.clone();
+                    self.state.update_config(c)?;
+                    Ok(format!("switched to {model_id}"))
+                })
+            }
+        }
+
+        state.set_model_switcher(Arc::new(MockSwitcher {
+            state: Arc::clone(&state),
+            count: Arc::clone(&switch_count),
+        }));
+
+        let gateway_url = spawn_router(build_gateway_router(Arc::clone(&state))).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        // /v1/models advertises both installed models.
+        let models_resp: Value = client
+            .get(format!("{gateway_url}/v1/models"))
+            .header(AUTHORIZATION, format!("Bearer {raw_key}"))
+            .send()
+            .await
+            .expect("models")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(models_resp["data"].as_array().expect("arr").len(), 2);
+
+        // Requesting the second installed model triggers auto-switch.
+        let resp = client
+            .post(format!("{gateway_url}/v1/chat/completions"))
+            .header(AUTHORIZATION, format!("Bearer {raw_key}"))
+            .json(&json!({
+                "model": "qwen4-oq3h",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "off"
+            }))
+            .send()
+            .await
+            .expect("chat");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(switch_count.load(Ordering::SeqCst), 1);
+        assert_eq!(seen_model.read().expect("read").as_str(), "qwen4-oq3h");
     }
 }

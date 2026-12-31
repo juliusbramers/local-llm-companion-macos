@@ -6,15 +6,20 @@
 
 ---
 
-## 1. Quick-Switch Cheat Sheet (Pre-Staged on DevMac)
+## 1. Autonomous Switching & Quick-Switch Cheat Sheet (Pre-Staged on DevMac)
 
-Both `qwen4-oq3h` and `qwen4-gguf-iq3-v35` (+ `DFlash2` draft) are downloaded and ready on DevMac. Switch in one command with zero code or Tailscale changes:
+Both `qwen4-oq3h` and `qwen4-gguf-iq3-v35` (+ `DFlash2` draft) are downloaded and ready on DevMac.
+
+- **Automatic client-driven switching:** `GET /v1/models` advertises every locally installed model (active model first). Whenever an OpenAI-compatible client (such as Hermes with **Discover models** enabled) sends a request for a different installed model, the `local-llm` gateway automatically drains, cleanly unloads the old engine, loads the requested model with its saved engine/KV/context/draft settings, persists `active_model`, and serves the request transparently (~14s to switch to oMLX `qwen4-oq3h`, ~38s to switch to Splash-M1 + `DFlash2` `qwen4-gguf-iq3-v35`).
+- **Client-controlled reasoning:** Both `qwen4-daily` and `qwen4-fast` run with `thinking = auto`, so the client's `reasoning_effort` / Thinking toggle (`off`/`none`/`minimal` vs `low`/`medium`/`high`/`xhigh`) directly controls whether the model emits reasoning tokens.
+
+You can also switch manually from the CLI in one command with zero code or Tailscale changes:
 
 ```sh
 # General-purpose daily assistant (reasoning/thinking auto, 65K–114K ctx, best accuracy)
 local-llm profile use qwen4-daily
 
-# Fast speculative-decoding mode (Splash-M1 + DFlash2, 100–175 tok/s, 65K ctx)
+# Fast speculative-decoding mode (Splash-M1 + DFlash2, 100–175 tok/s, 65K ctx, thinking auto)
 local-llm profile use qwen4-fast
 
 # Extended 114K context (32 GiB conservative long-context default)
@@ -33,7 +38,7 @@ local-llm profile use qwen4-128k-32g
 | **Model ID** | `qwen4-oq3h` | `qwen4-gguf-iq3-v35` | `qwen4-oq3h` |
 | **Engine** | Native oMLX `0.8.9` | **Splash-M1 `1.9.3-m1` + `DFlash2`** | Native oMLX `0.8.9` |
 | **Context Window** | `65,536` *(tuned to `114,688` on DevMac)* | `65,536` | **`131,072`** |
-| **Thinking / Reasoning** | `auto` (`off`/`low`/`high`/`xhigh`) | `off` (snappy direct answers) | `off` |
+| **Thinking / Reasoning** | `auto` (`off`/`low`/`high`/`xhigh`) | `auto` (`off`/`low`/`high`/`xhigh`) | `off` |
 | **Decode Speed (Normal)** | **~50–65 tok/s** | **~85–175 tok/s** | **49.7–52.9 tok/s** |
 | **Decode Speed (Tool Calls / JSON)** | ~50–60 tok/s | **~135–449 tok/s** *(DFlash2 burst)* | ~50 tok/s |
 | **Decode Speed at Long Context** | **50.46 tok/s** @ 100K | **102.53 tok/s** @ 52K | **49.69 tok/s** @ 116K |
