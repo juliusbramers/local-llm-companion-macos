@@ -195,6 +195,11 @@ impl UpdateManager {
                 }
                 let current = state.active_splash_version.replace(prev.clone());
                 state.previous_splash_version = current;
+                let prev_variant = state.previous_splash_variant.clone();
+                if let Some(pv) = prev_variant {
+                    let cur_variant = state.splash_variant.replace(pv);
+                    state.previous_splash_variant = cur_variant;
+                }
                 state.save(&state_path)?;
                 Ok(prev)
             }
@@ -278,6 +283,57 @@ impl UpdateManager {
         }
 
         Ok(staged_bin)
+    }
+
+    /// Queries GitHub Releases for `repo` (e.g. `"juliusbramers/local-llm-companion-macos"`)
+    /// and returns the latest stable release `(version, html_url)`, strictly filtering out
+    /// prereleases and `.dev`/`rc`/`alpha`/`beta`/`nightly`/`canary` tags.
+    pub async fn fetch_latest_stable_github_release(
+        repo: &str,
+    ) -> ServiceResult<Option<(String, String)>> {
+        #[derive(Deserialize)]
+        struct GhRelease {
+            tag_name: String,
+            prerelease: bool,
+            draft: bool,
+            html_url: String,
+        }
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .user_agent(concat!("local-llm/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| ServiceError::Update(format!("failed building HTTP client: {e}")))?;
+
+        let url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+        let resp = client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|e| ServiceError::Update(format!("GitHub release check failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(ServiceError::Update(format!(
+                "GitHub releases API returned HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+
+        let releases: Vec<GhRelease> = resp
+            .json()
+            .await
+            .map_err(|e| ServiceError::Update(format!("invalid GitHub releases JSON: {e}")))?;
+
+        for rel in releases {
+            if rel.draft || !is_stable_release_tag(&rel.tag_name, rel.prerelease) {
+                continue;
+            }
+            let version = rel.tag_name.trim_start_matches('v').to_string();
+            return Ok(Some((version, rel.html_url)));
+        }
+
+        Ok(None)
     }
 }
 

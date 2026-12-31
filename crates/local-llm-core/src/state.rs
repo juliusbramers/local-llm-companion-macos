@@ -227,6 +227,8 @@ pub struct RuntimeState {
     pub previous_splash_version: Option<String>,
     /// `"official"` (M3+) or `"m1"` (M1/M2).
     pub splash_variant: Option<String>,
+    #[serde(default)]
+    pub previous_splash_variant: Option<String>,
     pub active_cli_version: Option<String>,
     pub update_journal: Option<UpdateJournal>,
 }
@@ -240,6 +242,7 @@ impl Default for RuntimeState {
             active_splash_version: None,
             previous_splash_version: None,
             splash_variant: None,
+            previous_splash_variant: None,
             active_cli_version: None,
             update_journal: None,
         }

@@ -15,9 +15,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::Stream;
 use local_llm_core::{ModelFamily, ReasoningCapability};
-use local_llm_macos::SleepAssertion;
+use local_llm_macos::{MemoryPressure, SleepAssertion};
 use serde_json::{Map, Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, watch};
 use tokio::time::Sleep;
 use tracing::{debug, info, warn};
 
@@ -36,6 +36,139 @@ const HOP_BY_HOP_HEADERS: &[&str] = &[
 ];
 
 const RETRY_AFTER_SECS: &str = "5";
+const RETRY_AFTER_WARNING_SECS: &str = "15";
+const RETRY_AFTER_CRITICAL_SECS: &str = "30";
+/// Estimated prompt token threshold above which new requests are paused under `Warning` pressure.
+const WARNING_LONG_PROMPT_TOKENS: usize = 32_768;
+/// Sustained swapout growth threshold per sampling interval (256 MiB).
+pub const SWAPOUT_GROWTH_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Explicit lifecycle state of the service supervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupervisorState {
+    Starting,
+    Loading,
+    Ready,
+    Recovering,
+}
+
+impl SupervisorState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Loading => "loading",
+            Self::Ready => "ready",
+            Self::Recovering => "recovering",
+        }
+    }
+}
+
+/// Proactive memory-pressure admission state observed by the gateway.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryGuardState {
+    #[default]
+    Normal,
+    Warning,
+    Critical,
+}
+
+impl MemoryGuardState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Warning => "warning",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+/// Stateful hysteresis policy ladder combining macOS memory pressure events
+/// and periodic `swapouts` byte deltas.
+#[derive(Debug, Default, Clone)]
+pub struct MemoryGuardPolicy {
+    state: MemoryGuardState,
+    consecutive_high_swapout: u8,
+    healthy_streak: u8,
+}
+
+impl MemoryGuardPolicy {
+    pub const fn new() -> Self {
+        Self {
+            state: MemoryGuardState::Normal,
+            consecutive_high_swapout: 0,
+            healthy_streak: 0,
+        }
+    }
+
+    pub const fn state(&self) -> MemoryGuardState {
+        self.state
+    }
+
+    /// Evaluates a periodic sample (pressure + swapout delta bytes) and returns
+    /// the updated [`MemoryGuardState`].
+    pub fn observe(
+        &mut self,
+        pressure: MemoryPressure,
+        swapout_delta_bytes: u64,
+    ) -> MemoryGuardState {
+        if swapout_delta_bytes > SWAPOUT_GROWTH_THRESHOLD_BYTES {
+            self.consecutive_high_swapout = self.consecutive_high_swapout.saturating_add(1);
+        } else {
+            self.consecutive_high_swapout = 0;
+        }
+
+        let swapout_critical = self.consecutive_high_swapout >= 2;
+
+        if pressure == MemoryPressure::Critical || swapout_critical {
+            self.state = MemoryGuardState::Critical;
+            self.healthy_streak = 0;
+            return self.state;
+        }
+
+        if self.state == MemoryGuardState::Critical {
+            if matches!(
+                pressure,
+                MemoryPressure::Normal | MemoryPressure::Unavailable
+            ) && swapout_delta_bytes <= SWAPOUT_GROWTH_THRESHOLD_BYTES
+            {
+                self.healthy_streak = self.healthy_streak.saturating_add(1);
+                if self.healthy_streak >= 3 {
+                    self.state = MemoryGuardState::Normal;
+                    self.healthy_streak = 0;
+                }
+            } else {
+                self.healthy_streak = 0;
+            }
+            return self.state;
+        }
+
+        self.healthy_streak = 0;
+        self.state = match pressure {
+            MemoryPressure::Warning => MemoryGuardState::Warning,
+            MemoryPressure::Critical => MemoryGuardState::Critical,
+            MemoryPressure::Normal | MemoryPressure::Unavailable => MemoryGuardState::Normal,
+        };
+        self.state
+    }
+
+    /// Handles an asynchronous kernel `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` transition.
+    pub fn observe_kernel_event(&mut self, pressure: MemoryPressure) -> MemoryGuardState {
+        match pressure {
+            MemoryPressure::Critical => {
+                self.state = MemoryGuardState::Critical;
+                self.healthy_streak = 0;
+            }
+            MemoryPressure::Warning if self.state != MemoryGuardState::Critical => {
+                self.state = MemoryGuardState::Warning;
+            }
+            MemoryPressure::Normal if self.state == MemoryGuardState::Warning => {
+                self.state = MemoryGuardState::Normal;
+            }
+            _ => {}
+        }
+        self.state
+    }
+}
 
 /// Dynamic gateway proxy configuration, swappable at runtime on model switches.
 #[derive(Debug, Clone)]
@@ -65,6 +198,9 @@ pub struct GatewayState {
     active_requests: Arc<AtomicUsize>,
     queued_requests: Arc<AtomicUsize>,
     admitting: AtomicBool,
+    supervisor_state: RwLock<SupervisorState>,
+    memory_guard_tx: watch::Sender<MemoryGuardState>,
+    memory_guard_rx: watch::Receiver<MemoryGuardState>,
 }
 
 impl GatewayState {
@@ -82,6 +218,7 @@ impl GatewayState {
             .map_err(|err| ServiceError::Gateway(format!("failed to build HTTP client: {err}")))?;
 
         let permits = config.max_concurrent_requests.max(1);
+        let (memory_guard_tx, memory_guard_rx) = watch::channel(MemoryGuardState::Normal);
         Ok(Self {
             auth,
             config: Arc::new(RwLock::new(config)),
@@ -90,6 +227,9 @@ impl GatewayState {
             active_requests: Arc::new(AtomicUsize::new(0)),
             queued_requests: Arc::new(AtomicUsize::new(0)),
             admitting: AtomicBool::new(true),
+            supervisor_state: RwLock::new(SupervisorState::Ready),
+            memory_guard_tx,
+            memory_guard_rx,
         })
     }
 
@@ -120,6 +260,27 @@ impl GatewayState {
 
     pub fn is_admitting(&self) -> bool {
         self.admitting.load(Ordering::SeqCst)
+    }
+
+    pub fn set_supervisor_state(&self, next: SupervisorState) {
+        if let Ok(mut guard) = self.supervisor_state.write() {
+            *guard = next;
+        }
+    }
+
+    pub fn supervisor_state(&self) -> SupervisorState {
+        self.supervisor_state
+            .read()
+            .map(|g| *g)
+            .unwrap_or(SupervisorState::Starting)
+    }
+
+    pub fn set_memory_guard_state(&self, next: MemoryGuardState) {
+        let _ = self.memory_guard_tx.send(next);
+    }
+
+    pub fn memory_guard_state(&self) -> MemoryGuardState {
+        *self.memory_guard_rx.borrow()
     }
 
     pub fn active_requests(&self) -> usize {
@@ -386,6 +547,7 @@ fn parse_positive_u64(val: &Value, param: &str) -> Result<u64, (StatusCode, Json
 pub fn build_gateway_router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/ready", get(ready_handler))
         .route("/v1/models", get(list_models_handler))
         .route("/v1/models/{id}", get(get_model_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
@@ -397,6 +559,32 @@ pub fn build_gateway_router(state: Arc<GatewayState>) -> Router {
 
 async fn health_handler() -> Json<Value> {
     Json(json!({ "status": "ok" }))
+}
+
+async fn ready_handler(State(state): State<Arc<GatewayState>>) -> Response {
+    let sup_state = state.supervisor_state();
+    let pressure = state.memory_guard_state();
+    if sup_state == SupervisorState::Ready && state.is_admitting() {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ready",
+                "state": sup_state.as_str(),
+                "memory_pressure": pressure.as_str(),
+            })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "not_ready",
+                "state": sup_state.as_str(),
+                "memory_pressure": pressure.as_str(),
+            })),
+        )
+            .into_response()
+    }
 }
 
 async fn list_models_handler(
@@ -595,6 +783,39 @@ async fn proxy_inference_request(
         body.to_vec()
     };
 
+    // Proactive memory pressure admission guard.
+    let pressure_state = state.memory_guard_state();
+    match pressure_state {
+        MemoryGuardState::Critical => {
+            log_request(
+                route,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(&key_id),
+                started,
+            );
+            return service_unavailable_with_retry_after(
+                "macOS memory pressure is critical or swapout growth detected; retry shortly",
+                RETRY_AFTER_CRITICAL_SECS,
+            );
+        }
+        MemoryGuardState::Warning => {
+            let estimated_prompt_tokens = outbound_body.len() / 4;
+            if estimated_prompt_tokens > WARNING_LONG_PROMPT_TOKENS {
+                log_request(
+                    route,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some(&key_id),
+                    started,
+                );
+                return service_unavailable_with_retry_after(
+                    "macOS memory pressure warning; long-context requests (>32K tokens) temporarily paused",
+                    RETRY_AFTER_WARNING_SECS,
+                );
+            }
+        }
+        MemoryGuardState::Normal => {}
+    }
+
     let active_guard = match acquire_concurrency_slot(&state, &cfg).await {
         Ok(guard) => guard,
         Err(resp) => {
@@ -702,9 +923,14 @@ async fn proxy_inference_request(
         idle_timeout,
         is_sse,
         active_guard,
+        StreamLogContext {
+            route,
+            status: status.as_u16(),
+            key_id,
+            started,
+            state: Arc::clone(&state),
+        },
     );
-
-    log_request(route, status, Some(&key_id), started);
 
     let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = status;
@@ -802,6 +1028,10 @@ fn rate_limited_response() -> Response {
 }
 
 fn service_unavailable_response(message: &str) -> Response {
+    service_unavailable_with_retry_after(message, RETRY_AFTER_SECS)
+}
+
+fn service_unavailable_with_retry_after(message: &str, retry_after: &'static str) -> Response {
     let mut resp = openai_error_response(
         StatusCode::SERVICE_UNAVAILABLE,
         message,
@@ -810,7 +1040,7 @@ fn service_unavailable_response(message: &str) -> Response {
         Some("service_unavailable"),
     );
     resp.headers_mut()
-        .insert(RETRY_AFTER, HeaderValue::from_static(RETRY_AFTER_SECS));
+        .insert(RETRY_AFTER, HeaderValue::from_static(retry_after));
     resp
 }
 
@@ -910,8 +1140,16 @@ async fn acquire_concurrency_slot(
     })
 }
 
-/// Wraps an upstream `reqwest` byte stream with two-phase timeout tracking and an
-/// RAII request guard.
+struct StreamLogContext {
+    route: &'static str,
+    status: u16,
+    key_id: String,
+    started: Instant,
+    state: Arc<GatewayState>,
+}
+
+/// Wraps an upstream `reqwest` byte stream with two-phase timeout tracking,
+/// sanitized stream-end completion telemetry, and an RAII request guard.
 ///
 /// - **Phase A (Prefill / First Substantive Token):** waits up to `prefill_deadline`
 ///   without resetting on SSE keepalive comment lines (`: ...`), so early-header
@@ -921,13 +1159,18 @@ async fn acquire_concurrency_slot(
 ///   enforces a per-chunk `idle_timeout`.
 ///
 /// Dropping this stream (e.g., when a downstream client disconnects) immediately
-/// drops the upstream stream and releases the active concurrency slot and sleep assertion.
+/// drops the upstream stream, emits a sanitized completion log, and releases the
+/// active concurrency slot and sleep assertion.
 struct PhaseAwareTimeoutStream<S> {
     inner: Pin<Box<S>>,
     idle_timeout: Duration,
     sleep: Pin<Box<Sleep>>,
     is_sse: bool,
     substantive_seen: bool,
+    ttft_ms: Option<u64>,
+    finish_state: &'static str,
+    logged: bool,
+    log_ctx: StreamLogContext,
     at_line_start: bool,
     in_comment_line: bool,
     _guard: ActiveRequestGuard,
@@ -940,6 +1183,7 @@ impl<S> PhaseAwareTimeoutStream<S> {
         idle_timeout: Duration,
         is_sse: bool,
         guard: ActiveRequestGuard,
+        log_ctx: StreamLogContext,
     ) -> Self {
         Self {
             inner: Box::pin(inner),
@@ -947,10 +1191,34 @@ impl<S> PhaseAwareTimeoutStream<S> {
             sleep: Box::pin(tokio::time::sleep_until(prefill_deadline)),
             is_sse,
             substantive_seen: false,
+            ttft_ms: None,
+            finish_state: "cancelled",
+            logged: false,
+            log_ctx,
             at_line_start: true,
             in_comment_line: false,
             _guard: guard,
         }
+    }
+
+    fn emit_completion_log(&mut self) {
+        if self.logged {
+            return;
+        }
+        self.logged = true;
+        let total_ms = self.log_ctx.started.elapsed().as_millis() as u64;
+        let ttft_ms = self.ttft_ms.unwrap_or(total_ms);
+        let pressure_level = self.log_ctx.state.memory_guard_state().as_str();
+        info!(
+            route = self.log_ctx.route,
+            status = self.log_ctx.status,
+            key_id = %self.log_ctx.key_id,
+            ttft_ms = ttft_ms,
+            total_ms = total_ms,
+            finish_state = self.finish_state,
+            pressure_level = pressure_level,
+            "gateway stream complete"
+        );
     }
 
     fn scan_for_substantive(&mut self, chunk: &[u8]) -> bool {
@@ -981,6 +1249,12 @@ impl<S> PhaseAwareTimeoutStream<S> {
     }
 }
 
+impl<S> Drop for PhaseAwareTimeoutStream<S> {
+    fn drop(&mut self) {
+        self.emit_completion_log();
+    }
+}
+
 impl<S> Stream for PhaseAwareTimeoutStream<S>
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
@@ -993,6 +1267,7 @@ where
             Poll::Ready(Some(Ok(chunk))) => {
                 if !this.substantive_seen && this.scan_for_substantive(&chunk) {
                     this.substantive_seen = true;
+                    this.ttft_ms = Some(this.log_ctx.started.elapsed().as_millis() as u64);
                     this.sleep
                         .as_mut()
                         .reset(tokio::time::Instant::now() + this.idle_timeout);
@@ -1003,15 +1278,26 @@ where
                 }
                 Poll::Ready(Some(Ok(chunk)))
             }
-            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(io::Error::other(err)))),
-            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Err(err))) => {
+                this.finish_state = "upstream_error";
+                this.emit_completion_log();
+                Poll::Ready(Some(Err(io::Error::other(err))))
+            }
+            Poll::Ready(None) => {
+                this.finish_state = "completed";
+                this.emit_completion_log();
+                Poll::Ready(None)
+            }
             Poll::Pending => {
                 if this.sleep.as_mut().poll(cx).is_ready() {
                     let msg = if this.substantive_seen {
+                        this.finish_state = "idle_timeout";
                         "upstream stream idle timeout exceeded"
                     } else {
+                        this.finish_state = "prefill_timeout";
                         "upstream prefill timeout exceeded before first substantive token"
                     };
+                    this.emit_completion_log();
                     Poll::Ready(Some(Err(io::Error::new(io::ErrorKind::TimedOut, msg))))
                 } else {
                     Poll::Pending
@@ -1572,5 +1858,118 @@ mod tests {
 
         release.notify_one();
         let _ = handle1.await.expect("join");
+    }
+
+    #[test]
+    fn memory_guard_policy_ladder_and_hysteresis() {
+        let mut policy = MemoryGuardPolicy::new();
+        assert_eq!(policy.state(), MemoryGuardState::Normal);
+
+        // Warning pressure pauses long-context only.
+        assert_eq!(
+            policy.observe(MemoryPressure::Warning, 0),
+            MemoryGuardState::Warning
+        );
+        assert_eq!(
+            policy.observe(MemoryPressure::Normal, 0),
+            MemoryGuardState::Normal
+        );
+
+        // Sustained swapout growth (>256 MiB over 2 consecutive intervals) triggers Critical.
+        let high_swap = SWAPOUT_GROWTH_THRESHOLD_BYTES + 1;
+        assert_eq!(
+            policy.observe(MemoryPressure::Normal, high_swap),
+            MemoryGuardState::Normal
+        );
+        assert_eq!(
+            policy.observe(MemoryPressure::Normal, high_swap),
+            MemoryGuardState::Critical
+        );
+
+        // Requires 3 consecutive healthy samples to recover from Critical.
+        assert_eq!(
+            policy.observe(MemoryPressure::Normal, 0),
+            MemoryGuardState::Critical
+        );
+        assert_eq!(
+            policy.observe(MemoryPressure::Normal, 0),
+            MemoryGuardState::Critical
+        );
+        assert_eq!(
+            policy.observe(MemoryPressure::Normal, 0),
+            MemoryGuardState::Normal
+        );
+    }
+
+    #[tokio::test]
+    async fn ready_endpoint_and_memory_guard_rejection() {
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { Json(json!({"choices": [{"message": {"content": "ok"}}]})) }),
+        );
+        let upstream_url = spawn_router(upstream).await;
+
+        let (raw_key, store) = generate_api_key();
+        let auth = ActiveKeyState::from_store(Some(&store)).expect("auth");
+        let state =
+            Arc::new(GatewayState::new(auth, test_gateway_config(upstream_url)).expect("state"));
+        let gateway_url = spawn_router(build_gateway_router(Arc::clone(&state))).await;
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        // /ready returns 200 when Ready & admitting, 503 when Loading.
+        let r_ok = client
+            .get(format!("{gateway_url}/ready"))
+            .send()
+            .await
+            .expect("ready ok");
+        assert_eq!(r_ok.status(), StatusCode::OK);
+
+        state.set_supervisor_state(SupervisorState::Loading);
+        let r_loading = client
+            .get(format!("{gateway_url}/ready"))
+            .send()
+            .await
+            .expect("ready loading");
+        assert_eq!(r_loading.status(), StatusCode::SERVICE_UNAVAILABLE);
+        state.set_supervisor_state(SupervisorState::Ready);
+
+        // Critical memory guard rejects with 503 + Retry-After: 30.
+        state.set_memory_guard_state(MemoryGuardState::Critical);
+        let crit_resp = client
+            .post(format!("{gateway_url}/v1/chat/completions"))
+            .header(AUTHORIZATION, format!("Bearer {raw_key}"))
+            .json(&json!({
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .expect("crit");
+        assert_eq!(crit_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            crit_resp
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("30")
+        );
+
+        // Warning allows short requests.
+        state.set_memory_guard_state(MemoryGuardState::Warning);
+        let warn_short = client
+            .post(format!("{gateway_url}/v1/chat/completions"))
+            .header(AUTHORIZATION, format!("Bearer {raw_key}"))
+            .json(&json!({
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .expect("warn short");
+        assert_eq!(warn_short.status(), StatusCode::OK);
     }
 }

@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, bail};
-use local_llm_core::{Config, ControlRequest, ControlResponse, ModelProfile, ProfileStore};
+use local_llm_core::{
+    Config, ControlRequest, ControlResponse, ModelProfile, ModelsRegistry, ProfileStore,
+    classify_model_family,
+};
 use local_llm_service::control::send_control_request;
 use owo_colors::OwoColorize;
 use serde::Serialize;
@@ -165,22 +168,53 @@ async fn run_use(ctx: &CommandContext, name: &str) -> Result<()> {
 
     let config_path = ctx.paths.config_file();
     let mut cfg = Config::load_or_default(&config_path)?;
-    cfg.active_profile = Some(profile.name.clone());
+    let registry = ModelsRegistry::load(&ctx.paths.models_file()).unwrap_or_default();
 
-    let target_model = cfg
-        .active_model
-        .clone()
-        .or_else(|| profile.model_alias.clone())
-        .unwrap_or_else(|| "default".to_string());
+    // Reconcile target model: prefer profile's target model when installed, or current active model
+    // if compatible; never silently apply incompatible KV/engine settings or flip trust_remote_code.
+    let target_model = if let Some(alias) = &profile.model_alias {
+        if registry.get(alias).is_some() {
+            cfg.active_model = Some(alias.clone());
+            alias.clone()
+        } else if let Some(active) = &cfg.active_model {
+            active.clone()
+        } else {
+            cfg.active_model = Some(alias.clone());
+            alias.clone()
+        }
+    } else {
+        cfg.active_model
+            .clone()
+            .unwrap_or_else(|| "default".to_string())
+    };
 
-    if cfg.active_model.is_none()
-        && let Some(alias) = &profile.model_alias
-    {
-        cfg.active_model = Some(alias.clone());
+    let mut reconciled_settings = profile.settings.clone();
+    if let Some(installed) = registry.get(&target_model) {
+        let (family, _) = if installed.family == local_llm_core::ModelFamily::Generic {
+            classify_model_family(
+                None,
+                &installed.repo_id,
+                &installed.id,
+                installed.has_ple_tensors,
+            )
+        } else {
+            (installed.family, installed.reasoning_capability)
+        };
+        reconciled_settings
+            .validate_for_model(family, installed.native_context_length)
+            .with_context(|| {
+                format!(
+                    "profile '{}' is incompatible with active model '{}'",
+                    profile.name, installed.id
+                )
+            })?;
+        // Preserve the installed model's explicit trust_remote_code consent.
+        reconciled_settings.trust_remote_code = installed.trust_remote_code;
     }
 
+    cfg.active_profile = Some(profile.name.clone());
     cfg.model_settings
-        .insert(target_model.clone(), profile.settings.clone());
+        .insert(target_model.clone(), reconciled_settings);
     cfg.save(&config_path)
         .with_context(|| format!("failed to save {}", config_path.display()))?;
 
@@ -190,19 +224,26 @@ async fn run_use(ctx: &CommandContext, name: &str) -> Result<()> {
     );
 
     let sock_path = ctx.paths.control_socket();
-    if sock_path.exists()
-        && let Ok(ControlResponse::Ok { message: resp }) = send_control_request(
+    if sock_path.exists() {
+        match send_control_request(
             &sock_path,
             &ControlRequest::SwitchModel {
                 model_id: target_model.clone(),
             },
         )
         .await
-    {
-        message = format!(
-            "Applied profile '{}' ({resp}). Run `local-llm restart` if engine/KV parameters changed.",
-            profile.name
-        );
+        {
+            Ok(ControlResponse::Ok { message: resp }) => {
+                message = format!("Applied profile '{}' ({resp}).", profile.name);
+            }
+            Ok(ControlResponse::Error { message: err }) => {
+                message = format!(
+                    "Applied profile '{}' in config, but live reload failed ({err}). Run `local-llm restart`.",
+                    profile.name
+                );
+            }
+            Err(_) | Ok(_) => {}
+        }
     }
 
     if ctx.json {

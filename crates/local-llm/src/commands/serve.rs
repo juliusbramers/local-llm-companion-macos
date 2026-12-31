@@ -4,8 +4,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use local_llm_core::{
-    AuthStore, Config, ModelsRegistry, RuntimeState, ThinkingMode, TransportMode,
+    AuthStore, Config, ModelsRegistry, RuntimeState, SleepAssertionMode, ThinkingMode,
+    TransportMode,
 };
+use local_llm_macos::SleepAssertion;
 use local_llm_service::engines::build_launch_plan;
 use local_llm_service::gateway::{ActiveKeyState, GatewayConfig, GatewayState};
 use local_llm_service::supervisor::{
@@ -114,6 +116,8 @@ pub async fn run(ctx: &CommandContext) -> Result<()> {
     };
 
     let auth_state = ActiveKeyState::from_store(Some(&auth_store))?;
+    let per_request_sleep =
+        config.prevent_sleep && config.sleep_assertion_mode == SleepAssertionMode::OnDemand;
     let gateway_config = GatewayConfig {
         upstream_base_url: format!("http://127.0.0.1:{}", plan.engine_port),
         internal_inference_key: plan.internal_inference_key,
@@ -128,9 +132,24 @@ pub async fn run(ctx: &CommandContext) -> Result<()> {
         prefill_timeout_secs: config.prefill_timeout_secs,
         stream_idle_timeout_secs: config.stream_idle_timeout_secs,
         queue_wait_timeout_secs: config.queue_wait_timeout_secs,
-        prevent_sleep: config.prevent_sleep,
+        prevent_sleep: per_request_sleep,
     };
     let gateway_state = Arc::new(GatewayState::new(auth_state, gateway_config)?);
+
+    // Hold daemon-lifetime IOPMAssertion when `prevent_sleep` is enabled in `always` mode.
+    let _daemon_sleep_assertion = if config.prevent_sleep
+        && config.sleep_assertion_mode == SleepAssertionMode::Always
+    {
+        match SleepAssertion::acquire("local-llm daemon active") {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                warn!(error = %err, "unable to acquire daemon-lifetime IOKit sleep assertion; continuing");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let mut sup_cfg = SupervisorConfig::new(
         ctx.paths.clone(),

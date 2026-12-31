@@ -5,23 +5,38 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use local_llm_core::{AppPaths, AuthStore, EngineKind, ServiceStatusSnapshot, ensure_private_dir};
+use local_llm_core::{
+    AppPaths, AuthStore, Config, EngineKind, ModelsRegistry, RuntimeState, ServiceStatusSnapshot,
+    ThinkingMode, classify_model_family, ensure_private_dir,
+};
+use local_llm_macos::{
+    MemoryPressure, MemoryPressureMonitor, SwapoutDeltaTracker, snapshot_memory,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::watch;
-use tracing::{error, info, warn};
+use tokio::sync::{mpsc, oneshot, watch};
+use tracing::{debug, error, info, warn};
 
 use crate::control::{BoxFuture, ControlHandler, spawn_control_server_with_shutdown};
+use crate::engines::build_launch_plan;
 use crate::error::{ServiceError, ServiceResult};
-use crate::gateway::{GatewayState, build_gateway_router};
+use crate::gateway::{
+    GatewayConfig, GatewayState, MemoryGuardPolicy, SupervisorState, build_gateway_router,
+};
 
-const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(360);
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_CHILD_KILL_GRACE: Duration = Duration::from_secs(5);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+
+struct SwitchModelCommand {
+    model_id: String,
+    reply: oneshot::Sender<ServiceResult<String>>,
+}
 
 /// Decoupled engine launch specification passed to [`Supervisor`].
 #[derive(Debug, Clone)]
@@ -231,6 +246,7 @@ pub async fn run_smoke_probe(
 /// optional inference engine child process.
 pub struct Supervisor {
     config: SupervisorConfig,
+    current_spec: Option<EngineLaunchSpec>,
     child: Option<Child>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -238,8 +254,10 @@ pub struct Supervisor {
 impl Supervisor {
     pub fn new(config: SupervisorConfig) -> Self {
         let (shutdown_tx, _rx) = watch::channel(false);
+        let current_spec = config.engine_spec.clone();
         Self {
             config,
+            current_spec,
             child: None,
             shutdown_tx,
         }
@@ -257,6 +275,7 @@ impl Supervisor {
 
         let gateway_state = Arc::clone(&self.config.gateway_state);
         gateway_state.set_admitting(false);
+        gateway_state.set_supervisor_state(SupervisorState::Starting);
 
         let tcp_listener = TcpListener::bind(self.config.bind_addr)
             .await
@@ -269,11 +288,13 @@ impl Supervisor {
         let actual_bind = tcp_listener.local_addr().unwrap_or(self.config.bind_addr);
         info!(bind = %actual_bind, "gateway TCP listener bound");
 
+        let (switch_tx, mut switch_rx) = mpsc::channel::<SwitchModelCommand>(4);
         let started_at = Instant::now();
         let control_handler = Arc::new(SupervisorControlHandler {
             paths: self.config.paths.clone(),
             gateway_state: Arc::clone(&gateway_state),
             shutdown_tx: self.shutdown_tx.clone(),
+            switch_tx,
             engine_kind: self.config.engine_kind,
             gateway_bind: actual_bind.to_string(),
             active_profile: self.config.active_profile.clone(),
@@ -310,7 +331,12 @@ impl Supervisor {
             }
         });
 
-        if let Some(spec) = self.config.engine_spec.clone() {
+        // Start proactive macOS memory pressure & swapout delta guard monitor.
+        let memory_monitor_handle =
+            spawn_memory_guard_monitor(Arc::clone(&gateway_state), self.shutdown_tx.subscribe());
+
+        if let Some(spec) = self.current_spec.clone() {
+            gateway_state.set_supervisor_state(SupervisorState::Loading);
             match self.start_and_verify_engine(&spec).await {
                 Ok(probe) => {
                     info!(
@@ -322,6 +348,7 @@ impl Supervisor {
                 }
                 Err(err) => {
                     error!(error = %err, "engine startup verification failed; shutting down");
+                    memory_monitor_handle.abort();
                     self.perform_shutdown(&control_socket_path, gateway_handle, control_handle)
                         .await;
                     return Err(err);
@@ -329,11 +356,13 @@ impl Supervisor {
             }
         }
 
+        gateway_state.set_supervisor_state(SupervisorState::Ready);
         gateway_state.set_admitting(true);
         info!(bind = %actual_bind, "supervisor admitting inference traffic");
 
-        let run_result = self.wait_for_termination().await;
+        let run_result = self.run_event_loop(&mut switch_rx).await;
 
+        memory_monitor_handle.abort();
         self.perform_shutdown(&control_socket_path, gateway_handle, control_handle)
             .await;
 
@@ -358,7 +387,10 @@ impl Supervisor {
         .await
     }
 
-    async fn wait_for_termination(&mut self) -> ServiceResult<()> {
+    async fn run_event_loop(
+        &mut self,
+        switch_rx: &mut mpsc::Receiver<SwitchModelCommand>,
+    ) -> ServiceResult<()> {
         let mut sigint = signal(SignalKind::interrupt()).map_err(|err| {
             ServiceError::Supervisor(format!("failed to register SIGINT handler: {err}"))
         })?;
@@ -367,56 +399,246 @@ impl Supervisor {
         })?;
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
-        let wait_shutdown_channel = async {
-            if *shutdown_rx.borrow() {
-                return;
-            }
-            while shutdown_rx.changed().await.is_ok() {
+        loop {
+            let wait_shutdown = async {
                 if *shutdown_rx.borrow() {
-                    break;
+                    return;
                 }
-            }
-        };
+                while shutdown_rx.changed().await.is_ok() {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            };
 
-        if let Some(child) = self.child.as_mut() {
-            tokio::select! {
-                _ = sigint.recv() => {
-                    info!("received SIGINT; initiating graceful shutdown");
-                    Ok(())
+            if let Some(child) = self.child.as_mut() {
+                tokio::select! {
+                    _ = sigint.recv() => {
+                        info!("received SIGINT; initiating graceful shutdown");
+                        return Ok(());
+                    }
+                    _ = sigterm.recv() => {
+                        info!("received SIGTERM; initiating graceful shutdown");
+                        return Ok(());
+                    }
+                    _ = wait_shutdown => {
+                        info!("received control shutdown request; initiating graceful shutdown");
+                        return Ok(());
+                    }
+                    Some(cmd) = switch_rx.recv() => {
+                        let res = self.handle_switch_model(&cmd.model_id).await;
+                        let _ = cmd.reply.send(res);
+                    }
+                    status = child.wait() => {
+                        match status {
+                            Ok(exit) => return Err(ServiceError::Supervisor(format!(
+                                "inference engine exited unexpectedly with status {exit}"
+                            ))),
+                            Err(err) => return Err(ServiceError::Supervisor(format!(
+                                "failed waiting on inference engine process: {err}"
+                            ))),
+                        }
+                    }
                 }
-                _ = sigterm.recv() => {
-                    info!("received SIGTERM; initiating graceful shutdown");
-                    Ok(())
-                }
-                _ = wait_shutdown_channel => {
-                    info!("received control shutdown request; initiating graceful shutdown");
-                    Ok(())
-                }
-                status = child.wait() => {
-                    match status {
-                        Ok(exit) => Err(ServiceError::Supervisor(format!(
-                            "inference engine exited unexpectedly with status {exit}"
-                        ))),
-                        Err(err) => Err(ServiceError::Supervisor(format!(
-                            "failed waiting on inference engine process: {err}"
-                        ))),
+            } else {
+                tokio::select! {
+                    _ = sigint.recv() => {
+                        info!("received SIGINT; initiating graceful shutdown");
+                        return Ok(());
+                    }
+                    _ = sigterm.recv() => {
+                        info!("received SIGTERM; initiating graceful shutdown");
+                        return Ok(());
+                    }
+                    _ = wait_shutdown => {
+                        info!("received control shutdown request; initiating graceful shutdown");
+                        return Ok(());
+                    }
+                    Some(cmd) = switch_rx.recv() => {
+                        let res = self.handle_switch_model(&cmd.model_id).await;
+                        let _ = cmd.reply.send(res);
                     }
                 }
             }
+        }
+    }
+
+    async fn handle_switch_model(&mut self, model_id: &str) -> ServiceResult<String> {
+        if model_id.trim().is_empty() {
+            return Err(ServiceError::Control(
+                "model_id must not be empty".to_string(),
+            ));
+        }
+
+        // If supervisor has no managed engine child (e.g. unit test / mock mode), update gateway config only.
+        if self.current_spec.is_none() {
+            let mut cfg = self.config.gateway_state.config_snapshot()?;
+            cfg.active_model_id = model_id.to_string();
+            self.config.gateway_state.update_config(cfg)?;
+            return Ok(format!("switched active model to {model_id}"));
+        }
+
+        // Load latest on-disk config, registry, and runtime state before disrupting traffic.
+        let app_cfg = Config::load_or_default(&self.config.paths.config_file())?;
+        let registry = ModelsRegistry::load(&self.config.paths.models_file())?;
+        let runtime_state = RuntimeState::load(&self.config.paths.state_file())?;
+
+        let installed = registry.get(model_id).ok_or_else(|| {
+            ServiceError::Control(format!(
+                "model '{model_id}' is not installed in {}",
+                self.config.paths.models_file().display()
+            ))
+        })?;
+        let settings = app_cfg.settings_for(&installed.id);
+        let (family, reasoning_capability) = if installed.family
+            == local_llm_core::ModelFamily::Generic
+            && installed.reasoning_capability == local_llm_core::ReasoningCapability::None
+        {
+            classify_model_family(
+                None,
+                &installed.repo_id,
+                &installed.id,
+                installed.has_ple_tensors,
+            )
         } else {
-            tokio::select! {
-                _ = sigint.recv() => {
-                    info!("received SIGINT; initiating graceful shutdown");
-                    Ok(())
+            (installed.family, installed.reasoning_capability)
+        };
+        settings.validate_for_model(family, installed.native_context_length)?;
+
+        let draft_dir = settings.draft_model.as_deref().and_then(|draft| {
+            let direct = PathBuf::from(draft);
+            if direct.is_dir() {
+                return Some(direct);
+            }
+            let canonical = self
+                .config
+                .paths
+                .drafts_dir()
+                .join(draft.replace('/', "__"));
+            if canonical.is_dir() {
+                return Some(canonical);
+            }
+            let short = self
+                .config
+                .paths
+                .drafts_dir()
+                .join(draft.rsplit('/').next().unwrap_or(draft));
+            short.is_dir().then_some(short)
+        });
+
+        let previous_spec = self.current_spec.clone();
+        let previous_gw_cfg = self.config.gateway_state.config_snapshot()?;
+
+        // 1. Pause admission and drain in-flight requests.
+        self.config.gateway_state.set_admitting(false);
+        self.config
+            .gateway_state
+            .set_supervisor_state(SupervisorState::Recovering);
+        let drain_deadline = Instant::now() + self.config.drain_timeout;
+        while self.config.gateway_state.active_requests() > 0 && Instant::now() < drain_deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // 2. Stop existing engine child cleanly.
+        if let Some(mut child) = self.child.take() {
+            terminate_child(&mut child, self.config.child_kill_grace).await;
+        }
+
+        // 3. Re-stage active/ symlinks, rewrite settings.json + model_settings.json, and launch candidate.
+        let plan_res = build_launch_plan(
+            &self.config.paths,
+            &app_cfg,
+            installed,
+            &settings,
+            &runtime_state,
+            draft_dir.as_deref(),
+        );
+
+        let switch_res: ServiceResult<(EngineLaunchSpec, GatewayConfig, SmokeProbeResult)> =
+            match plan_res {
+                Ok(plan) => {
+                    let thinking_enabled = matches!(settings.thinking, ThinkingMode::Auto);
+                    let next_spec = EngineLaunchSpec {
+                        cli_path: plan.cli_path,
+                        argv: plan.argv,
+                        env: plan.env.into_iter().collect(),
+                        engine_port: plan.engine_port,
+                        internal_inference_key: plan.internal_inference_key.clone(),
+                        active_model_id: plan.active_model_alias.clone(),
+                        context_length: settings.context_length,
+                        max_tokens: settings.max_tokens,
+                        family,
+                        reasoning_capability,
+                        thinking_enabled,
+                        engine_log_path: self.config.paths.engine_log(),
+                    };
+                    let next_gw = GatewayConfig {
+                        upstream_base_url: format!("http://127.0.0.1:{}", plan.engine_port),
+                        internal_inference_key: plan.internal_inference_key,
+                        active_model_id: plan.active_model_alias,
+                        context_length: settings.context_length,
+                        max_tokens: settings.max_tokens,
+                        family,
+                        reasoning_capability,
+                        thinking_enabled,
+                        max_concurrent_requests: app_cfg.max_concurrent_requests,
+                        max_queued_requests: app_cfg.max_queued_requests,
+                        prefill_timeout_secs: app_cfg.prefill_timeout_secs,
+                        stream_idle_timeout_secs: app_cfg.stream_idle_timeout_secs,
+                        queue_wait_timeout_secs: app_cfg.queue_wait_timeout_secs,
+                        prevent_sleep: app_cfg.prevent_sleep,
+                    };
+                    match self.start_and_verify_engine(&next_spec).await {
+                        Ok(probe) => Ok((next_spec, next_gw, probe)),
+                        Err(err) => Err(err),
+                    }
                 }
-                _ = sigterm.recv() => {
-                    info!("received SIGTERM; initiating graceful shutdown");
-                    Ok(())
+                Err(err) => Err(err),
+            };
+
+        match switch_res {
+            Ok((next_spec, next_gw, probe)) => {
+                self.config.gateway_state.update_config(next_gw)?;
+                self.current_spec = Some(next_spec);
+                self.config
+                    .gateway_state
+                    .set_supervisor_state(SupervisorState::Ready);
+                self.config.gateway_state.set_admitting(true);
+                info!(
+                    model = %installed.id,
+                    total_ms = probe.total_ms,
+                    "live model switch completed and smoke probe passed"
+                );
+                Ok(format!(
+                    "reloaded engine with model '{}' ({})",
+                    installed.id, probe.message
+                ))
+            }
+            Err(err) => {
+                warn!(
+                    model = %installed.id,
+                    error = %err,
+                    "live model switch failed; rolling back to previous model"
+                );
+                if let Some(mut failed_child) = self.child.take() {
+                    terminate_child(&mut failed_child, self.config.child_kill_grace).await;
                 }
-                _ = wait_shutdown_channel => {
-                    info!("received control shutdown request; initiating graceful shutdown");
-                    Ok(())
+                if let Some(prev_spec) = previous_spec {
+                    if let Err(rb_err) = self.start_and_verify_engine(&prev_spec).await {
+                        error!(error = %rb_err, "rollback to previous engine also failed");
+                    } else {
+                        let _ = self.config.gateway_state.update_config(previous_gw_cfg);
+                        self.current_spec = Some(prev_spec);
+                        self.config
+                            .gateway_state
+                            .set_supervisor_state(SupervisorState::Ready);
+                        self.config.gateway_state.set_admitting(true);
+                    }
                 }
+                Err(ServiceError::Supervisor(format!(
+                    "failed to reload engine with model '{}': {err}",
+                    installed.id
+                )))
             }
         }
     }
@@ -538,10 +760,67 @@ async fn terminate_child(child: &mut Child, grace: Duration) {
     }
 }
 
+fn spawn_memory_guard_monitor(
+    gateway_state: Arc<GatewayState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<MemoryPressure>();
+        let _monitor = match MemoryPressureMonitor::start(move |pressure| {
+            let _ = event_tx.send(pressure);
+        }) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                debug!(error = %err, "GCD memory pressure monitor unavailable; using polling only");
+                None
+            }
+        };
+
+        let mut tracker = SwapoutDeltaTracker::new();
+        let mut policy = MemoryGuardPolicy::new();
+        let mut ticker = tokio::time::interval(MEMORY_SAMPLE_INTERVAL);
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                Some(pressure) = event_rx.recv() => {
+                    let prev = policy.state();
+                    let next = policy.observe_kernel_event(pressure);
+                    if next != prev {
+                        warn!(from = prev.as_str(), to = next.as_str(), "memory pressure guard transition (GCD event)");
+                        gateway_state.set_memory_guard_state(next);
+                    }
+                }
+                _ = ticker.tick() => {
+                    if let Ok(snap) = snapshot_memory() {
+                        let swapout_delta = tracker.observe(&snap);
+                        let prev = policy.state();
+                        let next = policy.observe(snap.pressure, swapout_delta);
+                        if next != prev {
+                            warn!(
+                                from = prev.as_str(),
+                                to = next.as_str(),
+                                swapout_delta_bytes = swapout_delta,
+                                "memory pressure guard transition"
+                            );
+                            gateway_state.set_memory_guard_state(next);
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 struct SupervisorControlHandler {
     paths: AppPaths,
     gateway_state: Arc<GatewayState>,
     shutdown_tx: watch::Sender<bool>,
+    switch_tx: mpsc::Sender<SwitchModelCommand>,
     engine_kind: EngineKind,
     gateway_bind: String,
     active_profile: Option<String>,
@@ -596,11 +875,19 @@ impl ControlHandler for SupervisorControlHandler {
                     "model_id must not be empty".to_string(),
                 ));
             }
-            let mut cfg = self.gateway_state.config_snapshot()?;
-            cfg.active_model_id = model_id.clone();
-            self.gateway_state.update_config(cfg)?;
-            info!(model_id = %model_id, "updated active model id in gateway");
-            Ok(format!("switched active model to {model_id}"))
+            let (reply_tx, reply_rx) = oneshot::channel();
+            self.switch_tx
+                .send(SwitchModelCommand {
+                    model_id,
+                    reply: reply_tx,
+                })
+                .await
+                .map_err(|_| {
+                    ServiceError::Control("supervisor switch channel closed".to_string())
+                })?;
+            reply_rx.await.map_err(|_| {
+                ServiceError::Control("supervisor dropped switch reply channel".to_string())
+            })?
         })
     }
 

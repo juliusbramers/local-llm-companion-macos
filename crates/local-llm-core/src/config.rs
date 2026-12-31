@@ -261,6 +261,44 @@ impl FromStr for PleOffloadMode {
     }
 }
 
+/// Controls when `local-llm serve` holds a macOS `IOPMAssertion` (`PreventUserIdleSystemSleep`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SleepAssertionMode {
+    #[default]
+    Always,
+    OnDemand,
+}
+
+impl SleepAssertionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::OnDemand => "on-demand",
+        }
+    }
+}
+
+impl fmt::Display for SleepAssertionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SleepAssertionMode {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "always" | "daemon" => Ok(Self::Always),
+            "on-demand" | "on_demand" | "request" => Ok(Self::OnDemand),
+            other => Err(CoreError::InvalidConfig(format!(
+                "unknown sleep assertion mode '{other}' (expected: always, on-demand)"
+            ))),
+        }
+    }
+}
+
 /// Top-level user configuration persisted in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -277,6 +315,7 @@ pub struct Config {
     pub stream_idle_timeout_secs: u64,
     pub queue_wait_timeout_secs: u64,
     pub prevent_sleep: bool,
+    pub sleep_assertion_mode: SleepAssertionMode,
     pub model_settings: BTreeMap<String, ModelSettings>,
 }
 
@@ -295,6 +334,7 @@ impl Default for Config {
             stream_idle_timeout_secs: 300,
             queue_wait_timeout_secs: 300,
             prevent_sleep: true,
+            sleep_assertion_mode: SleepAssertionMode::Always,
             model_settings: BTreeMap::new(),
         }
     }

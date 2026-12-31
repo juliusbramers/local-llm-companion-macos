@@ -60,7 +60,7 @@ pub fn build_launch_agent_config(
         stderr_log: ctx.paths.gateway_log(),
         env,
         keep_alive: true,
-        throttle_interval: 10,
+        throttle_interval: 30,
         process_type: "Standard".to_string(),
         use_caffeinate,
     })
@@ -77,7 +77,9 @@ pub async fn run_service(ctx: &CommandContext, cmd: ServiceCommand) -> Result<()
 pub fn run_service_install(ctx: &CommandContext, args: ServiceInstallArgs) -> Result<()> {
     ctx.paths.ensure_dirs()?;
     let plist_path = ctx.paths.launch_agent_plist();
-    let cfg = build_launch_agent_config(ctx, !args.no_caffeinate)?;
+    // Daemon holds native IOKit IOPMAssertion; caffeinate wrapper is opt-out / off by default.
+    let _ = args.no_caffeinate;
+    let cfg = build_launch_agent_config(ctx, false)?;
     install_plist(&plist_path, &cfg)
         .with_context(|| format!("failed to install LaunchAgent at {}", plist_path.display()))?;
 
@@ -276,7 +278,13 @@ async fn try_graceful_shutdown(ctx: &CommandContext) -> bool {
     }
     match send_control_request(&sock_path, &ControlRequest::Shutdown).await {
         Ok(ControlResponse::Ok { .. }) => {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            // Poll for control socket removal up to 12s (matching daemon drain budget).
+            for _ in 0..60 {
+                if !sock_path.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
             true
         }
         _ => false,

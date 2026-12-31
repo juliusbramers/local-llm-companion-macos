@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use local_llm_core::{ControlRequest, ControlResponse, OMLX_V0_8_9, RuntimeState};
+use local_llm_core::{Config, ControlRequest, ControlResponse, OMLX_V0_8_9, RuntimeState};
 use local_llm_macos::{ChipTier, probe_hardware};
 use local_llm_service::control::send_control_request;
 use local_llm_service::engines::{provision_omlx, provision_splash, select_splash_runtime};
@@ -56,12 +56,24 @@ pub async fn run_update(ctx: &CommandContext, args: UpdateArgs) -> Result<()> {
 
     if include_cli {
         let current = env!("CARGO_PKG_VERSION").to_string();
+        let (latest, update_available, download_url) =
+            match UpdateManager::fetch_latest_stable_github_release(
+                "juliusbramers/local-llm-companion-macos",
+            )
+            .await
+            {
+                Ok(Some((ver, url))) => {
+                    let avail = ver != current;
+                    (ver, avail, url)
+                }
+                _ => (current.clone(), false, CLI_RELEASES_URL.to_string()),
+            };
         checks.push(UpdateCheckResult {
             component: UpdateComponent::Cli,
-            current: Some(current.clone()),
-            latest: current,
-            update_available: false,
-            download_url: CLI_RELEASES_URL.to_string(),
+            current: Some(current),
+            latest,
+            update_available,
+            download_url,
         });
     }
 
@@ -160,7 +172,7 @@ async fn update_omlx_transactional(ctx: &CommandContext) -> Result<String> {
     next_state.save(&state_path)?;
     UpdateManager::advance_journal(&ctx.paths, "activating")?;
 
-    if let Err(err) = verify_running_service_smoke(ctx).await {
+    if let Err(err) = verify_candidate_runtime_smoke(ctx).await {
         let _ = UpdateManager::recover_interrupted_journal(&ctx.paths);
         return Err(err).context("smoke verification failed after oMLX activation; rolled back");
     }
@@ -200,12 +212,13 @@ async fn update_splash_transactional(ctx: &CommandContext, chip_tier: ChipTier) 
 
     let mut next_state = RuntimeState::load(&state_path)?;
     next_state.previous_splash_version = from_ver.clone();
+    next_state.previous_splash_variant = initial.splash_variant.clone();
     next_state.active_splash_version = Some(to_ver.to_string());
     next_state.splash_variant = Some(variant.clone());
     next_state.save(&state_path)?;
     UpdateManager::advance_journal(&ctx.paths, "activating")?;
 
-    if let Err(err) = verify_running_service_smoke(ctx).await {
+    if let Err(err) = verify_candidate_runtime_smoke(ctx).await {
         let _ = UpdateManager::recover_interrupted_journal(&ctx.paths);
         return Err(err).context("smoke verification failed after Splash activation; rolled back");
     }
@@ -214,10 +227,35 @@ async fn update_splash_transactional(ctx: &CommandContext, chip_tier: ChipTier) 
     Ok(format!("Updated Splash ({variant}) to v{to_ver}"))
 }
 
-async fn verify_running_service_smoke(ctx: &CommandContext) -> Result<()> {
+async fn verify_candidate_runtime_smoke(ctx: &CommandContext) -> Result<()> {
     let sock = ctx.paths.control_socket();
     if !sock.exists() {
         return Ok(());
+    }
+    // Reload the running supervisor's engine child with the newly staged runtime in state.json
+    // so the smoke probe actually verifies the candidate runtime (not the old process).
+    let cfg = Config::load_or_default(&ctx.paths.config_file())?;
+    if let Some(active_model) = cfg.active_model {
+        match send_control_request(
+            &sock,
+            &ControlRequest::SwitchModel {
+                model_id: active_model,
+            },
+        )
+        .await?
+        {
+            ControlResponse::Ok { .. } => return Ok(()),
+            ControlResponse::Error { message } => {
+                return Err(anyhow::anyhow!(
+                    "candidate runtime reload/smoke probe failed: {message}"
+                ));
+            }
+            other => {
+                return Err(anyhow::anyhow!(
+                    "unexpected control response during candidate reload: {other:?}"
+                ));
+            }
+        }
     }
     match send_control_request(&sock, &ControlRequest::SmokeProbe).await? {
         ControlResponse::Ok { .. } => Ok(()),

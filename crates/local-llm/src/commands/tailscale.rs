@@ -33,7 +33,7 @@ pub async fn run(ctx: &CommandContext, cmd: TailscaleCommand) -> Result<()> {
     match cmd {
         TailscaleCommand::Status => run_status(ctx),
         TailscaleCommand::Enable(args) => run_enable(ctx, args),
-        TailscaleCommand::Disable => run_disable(ctx),
+        TailscaleCommand::Disable => run_disable(ctx).await,
     }
 }
 
@@ -214,10 +214,11 @@ fn run_enable(ctx: &CommandContext, args: TailscaleEnableArgs) -> Result<()> {
     Ok(())
 }
 
-fn run_disable(ctx: &CommandContext) -> Result<()> {
+async fn run_disable(ctx: &CommandContext) -> Result<()> {
     ctx.paths.ensure_dirs()?;
     let config_path = ctx.paths.config_file();
     let mut cfg = Config::load_or_default(&config_path)?;
+    let previous_transport = cfg.transport;
 
     let status = query_tailscale_status()?;
     if status.installed && status.backend_state == "Running" {
@@ -230,8 +231,18 @@ fn run_disable(ctx: &CommandContext) -> Result<()> {
     cfg.save(&config_path)
         .with_context(|| format!("failed to save {}", config_path.display()))?;
 
+    let mut rebound_note = String::new();
+    if previous_transport == TransportMode::TailnetHttp && ctx.paths.control_socket().exists() {
+        if crate::commands::service::run_restart(ctx).await.is_ok() {
+            rebound_note = " Restarted daemon to rebind gateway to 127.0.0.1.".to_string();
+        } else {
+            rebound_note =
+                " Run `local-llm restart` to rebind the running gateway to 127.0.0.1.".to_string();
+        }
+    }
+
     let msg = format!(
-        "Disabled Tailscale exposure and switched transport to `local-only` (http://127.0.0.1:{}/v1).",
+        "Disabled Tailscale exposure and switched transport to `local-only` (http://127.0.0.1:{}/v1).{rebound_note}",
         cfg.gateway_port
     );
     if ctx.json {

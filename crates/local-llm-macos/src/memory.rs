@@ -1,4 +1,5 @@
-use std::ffi::CString;
+use std::ffi::{CString, c_void};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -208,6 +209,140 @@ fn pressure_from_level(level: i32) -> MemoryPressure {
         4.. => MemoryPressure::Critical,
         2 | 3 => MemoryPressure::Warning,
         _ => MemoryPressure::Normal,
+    }
+}
+
+// Grand Central Dispatch `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` FFI.
+type DispatchObject = *mut c_void;
+type DispatchQueue = *mut c_void;
+type DispatchSource = *mut c_void;
+
+const DISPATCH_MEMORYPRESSURE_NORMAL: usize = 0x01;
+const DISPATCH_MEMORYPRESSURE_WARN: usize = 0x02;
+const DISPATCH_MEMORYPRESSURE_CRITICAL: usize = 0x04;
+const DISPATCH_MEMORYPRESSURE_ALL: usize = DISPATCH_MEMORYPRESSURE_NORMAL
+    | DISPATCH_MEMORYPRESSURE_WARN
+    | DISPATCH_MEMORYPRESSURE_CRITICAL;
+const DISPATCH_QUEUE_PRIORITY_DEFAULT: isize = 0;
+
+unsafe extern "C" {
+    static _dispatch_source_type_memorypressure: c_void;
+    fn dispatch_get_global_queue(identifier: isize, flags: usize) -> DispatchQueue;
+    fn dispatch_source_create(
+        source_type: *const c_void,
+        handle: usize,
+        mask: usize,
+        queue: DispatchQueue,
+    ) -> DispatchSource;
+    fn dispatch_set_context(object: DispatchObject, context: *mut c_void);
+    fn dispatch_source_set_event_handler_f(
+        source: DispatchSource,
+        handler: extern "C" fn(*mut c_void),
+    );
+    fn dispatch_source_set_cancel_handler_f(
+        source: DispatchSource,
+        handler: extern "C" fn(*mut c_void),
+    );
+    fn dispatch_source_get_data(source: DispatchSource) -> usize;
+    fn dispatch_resume(object: DispatchObject);
+    fn dispatch_source_cancel(source: DispatchSource);
+    fn dispatch_release(object: DispatchObject);
+}
+
+struct PressureCallbackContext {
+    source: DispatchSource,
+    callback: Arc<dyn Fn(MemoryPressure) + Send + Sync>,
+}
+
+extern "C" fn memory_pressure_event_handler(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is a valid pointer to `PressureCallbackContext` kept alive until cancel handler runs.
+    let state = unsafe { &*(ctx as *const PressureCallbackContext) };
+    // SAFETY: `state.source` is the active GCD dispatch source.
+    let flags = unsafe { dispatch_source_get_data(state.source) };
+    let pressure = if flags & DISPATCH_MEMORYPRESSURE_CRITICAL != 0 {
+        MemoryPressure::Critical
+    } else if flags & DISPATCH_MEMORYPRESSURE_WARN != 0 {
+        MemoryPressure::Warning
+    } else {
+        MemoryPressure::Normal
+    };
+    (state.callback)(pressure);
+}
+
+extern "C" fn memory_pressure_cancel_handler(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        // SAFETY: Reclaims the `Box<PressureCallbackContext>` allocated in `MemoryPressureMonitor::start`.
+        unsafe {
+            drop(Box::from_raw(ctx as *mut PressureCallbackContext));
+        }
+    }
+}
+
+/// RAII handle for a macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` subscription.
+///
+/// Cancels and releases the GCD dispatch source when dropped.
+pub struct MemoryPressureMonitor {
+    source: DispatchSource,
+}
+
+// SAFETY: `DispatchSource` is thread-safe for `dispatch_source_cancel` / `dispatch_release`.
+unsafe impl Send for MemoryPressureMonitor {}
+unsafe impl Sync for MemoryPressureMonitor {}
+
+impl MemoryPressureMonitor {
+    /// Subscribes to macOS kernel memory pressure notifications via GCD and invokes
+    /// `on_pressure` whenever the kernel reports `Normal`, `Warning`, or `Critical`.
+    pub fn start<F>(on_pressure: F) -> Result<Self, MacOsError>
+    where
+        F: Fn(MemoryPressure) + Send + Sync + 'static,
+    {
+        // SAFETY: Standard libdispatch calls; all pointers are checked for null.
+        unsafe {
+            let queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+            if queue.is_null() {
+                return Err(MacOsError::MemoryTelemetry(
+                    "dispatch_get_global_queue returned null".to_string(),
+                ));
+            }
+            let source = dispatch_source_create(
+                &_dispatch_source_type_memorypressure as *const c_void,
+                0,
+                DISPATCH_MEMORYPRESSURE_ALL,
+                queue,
+            );
+            if source.is_null() {
+                return Err(MacOsError::MemoryTelemetry(
+                    "dispatch_source_create(MEMORYPRESSURE) returned null".to_string(),
+                ));
+            }
+
+            let ctx = Box::into_raw(Box::new(PressureCallbackContext {
+                source,
+                callback: Arc::new(on_pressure),
+            }));
+            dispatch_set_context(source, ctx.cast());
+            dispatch_source_set_event_handler_f(source, memory_pressure_event_handler);
+            dispatch_source_set_cancel_handler_f(source, memory_pressure_cancel_handler);
+            dispatch_resume(source);
+
+            Ok(Self { source })
+        }
+    }
+}
+
+impl Drop for MemoryPressureMonitor {
+    fn drop(&mut self) {
+        if !self.source.is_null() {
+            // SAFETY: Cancels the GCD source (triggering cancel_handler to free ctx) and releases our ref.
+            unsafe {
+                dispatch_source_cancel(self.source);
+                dispatch_release(self.source);
+            }
+            self.source = std::ptr::null_mut();
+        }
     }
 }
 

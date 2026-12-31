@@ -20,7 +20,7 @@ pub use catalog::{
 pub use config::{
     Config, DEFAULT_ENGINE_PORT, DEFAULT_GATEWAY_PORT, DEFAULT_TAILSCALE_HTTPS_PORT, EngineKind,
     KvScheme, MAX_CONTEXT_LENGTH, MIN_CONTEXT_LENGTH, MemoryGuard, ModelSettings, PleOffloadMode,
-    ThinkingMode, TransportMode,
+    SleepAssertionMode, ThinkingMode, TransportMode,
 };
 pub use error::{CoreError, CoreResult};
 pub use paths::{AppPaths, LAUNCH_AGENT_LABEL, LAUNCH_AGENT_PLIST_NAME};
