@@ -31,16 +31,16 @@ struct RollbackOutput {
 pub async fn run_update(ctx: &CommandContext, args: UpdateArgs) -> Result<()> {
     ctx.paths.ensure_dirs()?;
 
-    if let Some(recovered) = UpdateManager::recover_interrupted_journal(&ctx.paths)? {
-        if !ctx.json {
-            println!(
-                "{} Recovered interrupted update journal for {} ({} -> {}).",
-                "!".yellow().bold(),
-                recovered.component,
-                recovered.from_version.as_deref().unwrap_or("none"),
-                recovered.to_version
-            );
-        }
+    if let Some(recovered) = UpdateManager::recover_interrupted_journal(&ctx.paths)?
+        && !ctx.json
+    {
+        println!(
+            "{} Recovered interrupted update journal for {} ({} -> {}).",
+            "!".yellow().bold(),
+            recovered.component,
+            recovered.from_version.as_deref().unwrap_or("none"),
+            recovered.to_version
+        );
     }
 
     let chip_tier = probe_hardware()

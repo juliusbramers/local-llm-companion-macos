@@ -12,7 +12,7 @@ version = "0.1.4"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/juliusbramers/local-llm-companion-macos"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 local-llm-core = { path = "crates/local-llm-core" }
@@ -51,3 +51,8 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -25,14 +25,15 @@ Every major technical choice for `local-llm` is recorded here with its rationale
 
 ---
 
-## ADR-003: Inference Engine Stack — oMLX `v0.8.7` Primary + Adaptive Splash (`1.9.0` / `splash-m1 1.8.2-m1.1`)
-- **Date:** 2026-12-20
+## ADR-003: Inference Engine Stack — oMLX `v0.8.9` Primary + Adaptive Splash (`1.9.3` / `splash-m1 1.9.3-m1`)
+- **Date:** 2026-12-31 (updated from 2026-12-20)
 - **Status:** Accepted
 - **Decision:**
-  - Provision **oMLX `v0.8.7`** privately from its official notarized macOS 26/27 DMG (`oMLX-0.8.7-macos26-27.dmg`, verified by SHA-256 and `codesign` Team ID `PSK5Q5T46L`).
+  - Provision **oMLX `v0.8.9`** privately from its official notarized macOS 26/27 DMG (`oMLX-0.8.9-macos26-27.dmg`, commit `7053ba8ec993`, verified by SHA-256 and `codesign` Team ID `PSK5Q5T46L`).
   - Support **Splash** as a per-model/profile external engine managed by oMLX (`external_engine: "splash"` + explicit private `integrations.splash_path`):
-    - **M3 / M4 / M5+:** Official `incoai/splash` (`v1.9.0+`).
-    - **M1 / M2:** Community Apple7/8 port `paperniuk/splash` (`v1.8.2-m1.1+`), clearly labeled as the M1/M2 acceleration engine with bounded prefill enabled by default to avoid macOS GPU timeouts.
+    - **M3 / M4 / M5+:** Official `incoai/splash` (`v1.9.3`, commit `0f6074d4fb75`).
+    - **M1 / M2:** Community Apple7/8 port `paperniuk/splash` (`v1.9.3-m1`, commit `1e1763b1e40f`), with explicit `--prefill-mode bounded --prefill-bound-ms 2000 --prefill-bound-scope buffer` injected by the wrapper unless overridden.
+  - Updater strictly rejects `.dev`, `-dev`, `rc`, `alpha`, `beta`, `nightly`, and `canary` tags even when GitHub marks `prerelease: false` (protecting against `oMLX v0.8.10.dev1`).
 - **Rationale:**
   - Extracting the notarized oMLX DMG privately provides precompiled custom Metal kernels (`mlx.metallib`) and bundled arm64 Python with **zero Xcode, zero local C++/nanobind builds, and zero global pollution** (never writes to `/Applications` or `~/.omlx`).
   - oMLX `0.8.7` (Dec 18, 2026) adds `oQh v2` trellis quantization, QSA `affine8` KV fix (#6015), Qwen 4 tool-call parser fixes (#6479/#6549), RAM + SSD prefix caching, and unified Splash supervision.
@@ -96,4 +97,10 @@ Every major technical choice for `local-llm` is recorded here with its rationale
 - **Date:** 2026-12-20
 - **Status:** Accepted
 - **Decision:** Isolate `local-llm` releases and `oMLX` / `Splash` runtimes into versioned directories outside `models/` and `config.toml`. Every update executes a journaled transaction (`discover → download → verify → stage → smoke-test → activate → commit`) and retains the prior working version for instant automatic or manual `local-llm rollback`.
-- **Rationale:** Model weights (20–45 GB) are never re-downloaded or endangered during updates, and a broken upstream oMLX or Splash release can never leave the user with a dead server.
+## ADR-010: Proactive Memory Pressure Guard, 100% Expert Residency & Phase-Aware Streaming
+- **Date:** 2026-12-31
+- **Status:** Accepted
+- **Decision:**
+  - Keep 100% MoE expert residency across all built-in profiles (never default to 65–75% partial expert offload) and decouple SSD prefix caching (`ssd_prefix_cache`) from RAM hot cache (`hot_cache_mb = 0` valid).
+  - Run a proactive macOS memory guard combining `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` and 5 s `SwapoutDeltaTracker` sampling: `Warning` pauses >32K prompts (`503` + `Retry-After: 15`); `Critical` or >256 MiB swapout growth across 2 consecutive intervals pauses all new inference (`503` + `Retry-After: 30`) until 3 consecutive healthy samples restore `Normal`.
+  - Enforce two-phase SSE streaming timeouts (Phase A prefill deadline ignoring `: keepalive` comments; Phase B per-chunk decode idle timeout) plus bounded queue-wait timeout (`429` + `Retry-After`) and unauthenticated `/ready` readiness endpoint.

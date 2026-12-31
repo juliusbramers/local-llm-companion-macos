@@ -486,26 +486,26 @@ impl ModelSettings {
                 self.max_tokens, self.context_length
             )));
         }
-        if let Some(gb) = self.memory_guard_gb {
-            if !gb.is_finite() || gb <= 0.0 || gb > 1024.0 {
-                return Err(CoreError::Validation(format!(
-                    "memory_guard_gb ({gb}) must be finite and within (0, 1024]"
-                )));
-            }
+        if let Some(gb) = self.memory_guard_gb
+            && (!gb.is_finite() || gb <= 0.0 || gb > 1024.0)
+        {
+            return Err(CoreError::Validation(format!(
+                "memory_guard_gb ({gb}) must be finite and within (0, 1024]"
+            )));
         }
-        if let Some(pct) = self.expert_residency_pct {
-            if !(1..=100).contains(&pct) {
-                return Err(CoreError::Validation(format!(
-                    "expert_residency_pct ({pct}) must be within 1..=100"
-                )));
-            }
+        if let Some(pct) = self.expert_residency_pct
+            && !(1..=100).contains(&pct)
+        {
+            return Err(CoreError::Validation(format!(
+                "expert_residency_pct ({pct}) must be within 1..=100"
+            )));
         }
-        if let Some(step) = self.prefill_step_size {
-            if !(128..=8192).contains(&step) {
-                return Err(CoreError::Validation(format!(
-                    "prefill_step_size ({step}) must be within 128..=8192"
-                )));
-            }
+        if let Some(step) = self.prefill_step_size
+            && !(128..=8192).contains(&step)
+        {
+            return Err(CoreError::Validation(format!(
+                "prefill_step_size ({step}) must be within 128..=8192"
+            )));
         }
         if !self.temperature.is_finite() || !(0.0..=2.0).contains(&self.temperature) {
             return Err(CoreError::Validation(format!(
@@ -519,17 +519,17 @@ impl ModelSettings {
                 self.top_p
             )));
         }
-        if let Some(k) = self.top_k {
-            if k == 0 {
-                return Err(CoreError::Validation("top_k must be >= 1".to_string()));
-            }
+        if let Some(k) = self.top_k
+            && k == 0
+        {
+            return Err(CoreError::Validation("top_k must be >= 1".to_string()));
         }
-        if let Some(penalty) = self.presence_penalty {
-            if !penalty.is_finite() || !(-2.0..=2.0).contains(&penalty) {
-                return Err(CoreError::Validation(format!(
-                    "presence_penalty ({penalty}) must be within -2.0..=2.0"
-                )));
-            }
+        if let Some(penalty) = self.presence_penalty
+            && (!penalty.is_finite() || !(-2.0..=2.0).contains(&penalty))
+        {
+            return Err(CoreError::Validation(format!(
+                "presence_penalty ({penalty}) must be within -2.0..=2.0"
+            )));
         }
 
         Ok(())

@@ -1,7 +1,7 @@
 class LocalLlm < Formula
   desc "Standalone Apple Silicon OpenAI-compatible local LLM server over Tailscale"
   homepage "https://github.com/juliusbramers/local-llm-companion-macos"
-  url "https://github.com/juliusbramers/local-llm-companion-macos/releases/download/v0.1.0/local-llm-v0.1.0-aarch64-apple-darwin.tar.gz"
+  url "https://github.com/juliusbramers/local-llm-companion-macos/releases/download/v0.1.4/local-llm-v0.1.4-aarch64-apple-darwin.tar.gz"
   sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
   license "MIT"
 

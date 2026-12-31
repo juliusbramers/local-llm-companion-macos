@@ -221,10 +221,11 @@ async fn run_disable(ctx: &CommandContext) -> Result<()> {
     let previous_transport = cfg.transport;
 
     let status = query_tailscale_status()?;
-    if status.installed && status.backend_state == "Running" {
-        if let Err(err) = disable_tailscale_serve(cfg.tailscale_https_port) {
-            tracing::warn!(error = %err, "disable_tailscale_serve returned warning");
-        }
+    if status.installed
+        && status.backend_state == "Running"
+        && let Err(err) = disable_tailscale_serve(cfg.tailscale_https_port)
+    {
+        tracing::warn!(error = %err, "disable_tailscale_serve returned warning");
     }
 
     cfg.transport = TransportMode::LocalOnly;

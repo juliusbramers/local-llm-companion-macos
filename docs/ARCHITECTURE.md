@@ -34,13 +34,13 @@
 │                                │ 127.0.0.1:8788 (internal sub-key) │
 │                                ▼                                   │
 │  ┌──────────────────────────────────────────────────────────────┐  │
-│  │ Private oMLX v0.8.7 (`runtimes/omlx/0.8.7/oMLX.app/...`)     │  │
+│  │ Private oMLX v0.8.9 (`runtimes/omlx/0.8.9/oMLX.app/...`)     │  │
 │  │ • Headless, isolated HOME/TMPDIR, `--no-hf-cache`            │  │
-│  │ • Native MLX + PLE SSD offload + expert residency + KV cache │  │
+│  │ • Native MLX + PLE SSD offload + 100% experts + SSD cache    │  │
 │  │                                                              │  │
 │  │   └── Optional External Engine (`integrations.splash_path`)  │  │
-│  │       • M3+: `runtimes/splash/1.9.0/bin/splash`              │  │
-│  │       • M1/M2: `runtimes/splash/1.8.2-m1.1/bin/splash-m1`    │  │
+│  │       • M3+: `runtimes/splash/1.9.3/bin/splash`              │  │
+│  │       • M1/M2: `runtimes/splash/1.9.3-m1/bin/splash-m1`      │  │
 │  │       • DFlash2 speculative decoding (`incoai/...-DFlash2`)  │  │
 │  └──────────────────────────────────────────────────────────────┘  │
 └────────────────────────────────────────────────────────────────────┘
