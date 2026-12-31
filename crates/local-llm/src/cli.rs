@@ -283,6 +283,14 @@ pub struct ConfigSetArgs {
     #[arg(long, value_name = "MB")]
     pub hot_cache_mb: Option<u32>,
 
+    /// Enable or disable SSD prefix cache (decoupled from RAM hot cache).
+    #[arg(long, value_name = "BOOL")]
+    pub ssd_prefix_cache: Option<bool>,
+
+    /// Prefill step size in tokens (128..=8192) for long-context memory pacing.
+    #[arg(long, value_name = "N")]
+    pub prefill_step_size: Option<u32>,
+
     /// Thinking / reasoning mode (`off` or `auto`).
     #[arg(long, value_name = "MODE")]
     pub thinking: Option<ThinkingMode>,
@@ -330,6 +338,10 @@ pub struct ConfigSetArgs {
     /// Per-chunk SSE stream idle timeout in seconds.
     #[arg(long, value_name = "SECS")]
     pub stream_idle_timeout: Option<u64>,
+
+    /// Maximum seconds a queued request waits for a concurrency slot before HTTP 429.
+    #[arg(long, value_name = "SECS")]
+    pub queue_wait_timeout: Option<u64>,
 
     /// Enable or disable macOS idle-sleep prevention during active inference.
     #[arg(long, value_name = "BOOL")]

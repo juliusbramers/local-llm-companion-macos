@@ -13,8 +13,8 @@ pub use atomic::{
     write_json_atomic, write_toml_atomic,
 };
 pub use catalog::{
-    CatalogEntry, DFLASH2_QWEN4_DRAFT, ModelFormat, OMLX_V0_8_7, PinnedRuntime,
-    SPLASH_M1_V1_8_2_M1_1, SPLASH_OFFICIAL_V1_9_0, compatible_for_ram, curated_catalog,
+    CatalogEntry, DFLASH2_QWEN4_DRAFT, ModelFormat, OMLX_V0_8_9, PinnedRuntime,
+    SPLASH_M1_V1_9_3_M1, SPLASH_OFFICIAL_V1_9_3, compatible_for_ram, curated_catalog,
     find_catalog_entry, recommend_for_ram,
 };
 pub use config::{

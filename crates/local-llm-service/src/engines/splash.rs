@@ -6,7 +6,7 @@ use flate2::read::GzDecoder;
 use tar::Archive;
 
 use local_llm_core::{
-    AppPaths, PinnedRuntime, SPLASH_M1_V1_8_2_M1_1, SPLASH_OFFICIAL_V1_9_0, ensure_private_dir,
+    AppPaths, PinnedRuntime, SPLASH_M1_V1_9_3_M1, SPLASH_OFFICIAL_V1_9_3, ensure_private_dir,
 };
 use local_llm_macos::ChipTier;
 
@@ -16,8 +16,8 @@ use crate::error::{ServiceError, ServiceResult};
 /// Selects the appropriate pinned Splash runtime for the detected Apple Silicon chip tier.
 pub fn select_splash_runtime(tier: ChipTier) -> (&'static str, &'static PinnedRuntime) {
     match tier {
-        ChipTier::M3Plus => ("official", &SPLASH_OFFICIAL_V1_9_0),
-        ChipTier::M1M2 | ChipTier::Unknown => ("m1", &SPLASH_M1_V1_8_2_M1_1),
+        ChipTier::M3Plus => ("official", &SPLASH_OFFICIAL_V1_9_3),
+        ChipTier::M1M2 | ChipTier::Unknown => ("m1", &SPLASH_M1_V1_9_3_M1),
     }
 }
 
@@ -47,17 +47,17 @@ pub fn write_splash_wrapper(runtime_dir: &Path, binary_name: &str) -> ServiceRes
     let wrapper_path = bin_dir.join(binary_name);
 
     let search_roots = collect_search_roots(runtime_dir);
+    let bounded_prefill = binary_name == "splash-m1";
     let script = if let Some((python_path, launcher_path)) = find_python_launcher(&search_roots) {
-        format!(
-            "#!/bin/sh\nset -eu\nexport PYTHONNOUSERSITE=1\nexport HF_HUB_OFFLINE=1\nexport TRANSFORMERS_OFFLINE=1\nexport DO_NOT_TRACK=1\nexec {} {} \"$@\"\n",
+        let cmd = format!(
+            "{} {}",
             shell_quote(&python_path),
-            shell_quote(&launcher_path),
-        )
+            shell_quote(&launcher_path)
+        );
+        render_wrapper_script(&cmd, true, bounded_prefill)
     } else if let Some(native_bin) = find_native_binary(&search_roots, &wrapper_path) {
-        format!(
-            "#!/bin/sh\nset -eu\nexport HF_HUB_OFFLINE=1\nexport TRANSFORMERS_OFFLINE=1\nexport DO_NOT_TRACK=1\nexec {} \"$@\"\n",
-            shell_quote(&native_bin),
-        )
+        let cmd = shell_quote(&native_bin);
+        render_wrapper_script(&cmd, false, bounded_prefill)
     } else {
         return Err(ServiceError::Runtime(format!(
             "could not locate Splash Python launcher (`launcher.py`) or native binary under '{}'",
@@ -68,6 +68,36 @@ pub fn write_splash_wrapper(runtime_dir: &Path, binary_name: &str) -> ServiceRes
     fs::write(&wrapper_path, script)?;
     fs::set_permissions(&wrapper_path, fs::Permissions::from_mode(0o755))?;
     Ok(wrapper_path)
+}
+
+fn render_wrapper_script(exec_cmd: &str, is_python: bool, bounded_prefill: bool) -> String {
+    let mut script = String::from("#!/bin/sh\nset -eu\n");
+    if is_python {
+        script.push_str("export PYTHONNOUSERSITE=1\n");
+    }
+    script.push_str("export HF_HUB_OFFLINE=1\n");
+    script.push_str("export TRANSFORMERS_OFFLINE=1\n");
+    script.push_str("export DO_NOT_TRACK=1\n");
+
+    if bounded_prefill {
+        script.push_str(
+            "has_prefill_mode=0\n\
+             for arg in \"$@\"; do\n\
+               case \"$arg\" in\n\
+                 --prefill-mode|--prefill-mode=*) has_prefill_mode=1 ;;\n\
+               esac\n\
+             done\n\
+             if [ \"$has_prefill_mode\" -eq 0 ]; then\n",
+        );
+        script.push_str(&format!(
+            "  exec {exec_cmd} --prefill-mode bounded --prefill-bound-ms 2000 --prefill-bound-scope buffer \"$@\"\n"
+        ));
+        script.push_str(&format!("else\n  exec {exec_cmd} \"$@\"\nfi\n"));
+    } else {
+        script.push_str(&format!("exec {exec_cmd} \"$@\"\n"));
+    }
+
+    script
 }
 
 fn collect_search_roots(runtime_dir: &Path) -> Vec<PathBuf> {
@@ -225,24 +255,24 @@ mod tests {
     fn select_splash_runtime_matches_chip_tier() {
         let (variant_m3, rt_m3) = select_splash_runtime(ChipTier::M3Plus);
         assert_eq!(variant_m3, "official");
-        assert_eq!(rt_m3.version, SPLASH_OFFICIAL_V1_9_0.version);
+        assert_eq!(rt_m3.version, SPLASH_OFFICIAL_V1_9_3.version);
         assert_eq!(splash_binary_name(variant_m3), "splash");
 
         let (variant_m1, rt_m1) = select_splash_runtime(ChipTier::M1M2);
         assert_eq!(variant_m1, "m1");
-        assert_eq!(rt_m1.version, SPLASH_M1_V1_8_2_M1_1.version);
+        assert_eq!(rt_m1.version, SPLASH_M1_V1_9_3_M1.version);
         assert_eq!(splash_binary_name(variant_m1), "splash-m1");
 
         let (variant_unk, rt_unk) = select_splash_runtime(ChipTier::Unknown);
         assert_eq!(variant_unk, "m1");
-        assert_eq!(rt_unk.version, SPLASH_M1_V1_8_2_M1_1.version);
+        assert_eq!(rt_unk.version, SPLASH_M1_V1_9_3_M1.version);
     }
 
     #[test]
     fn write_splash_wrapper_supports_python_launcher_and_native_binary() {
-        // Case 1: Bundled Python + launcher.py inside a nested release folder.
+        // Case 1: Bundled Python + launcher.py inside a nested release folder (M1/M2 bounded prefill).
         let dir1 = tempdir().expect("tempdir");
-        let extracted = dir1.path().join("splash-1.8.2-m1.1");
+        let extracted = dir1.path().join("splash-1.9.3-m1");
         fs::create_dir_all(extracted.join("python/bin")).expect("mkdir python");
         fs::write(extracted.join("python/bin/python3"), b"#!/bin/sh\n").expect("write py");
         fs::write(extracted.join("launcher.py"), b"print('hi')\n").expect("write launcher");
@@ -254,10 +284,13 @@ mod tests {
         assert!(content1.contains("PYTHONNOUSERSITE=1"));
         assert!(content1.contains("python/bin/python3"));
         assert!(content1.contains("launcher.py"));
+        assert!(content1.contains(
+            "--prefill-mode bounded --prefill-bound-ms 2000 --prefill-bound-scope buffer"
+        ));
         let mode1 = fs::metadata(&wrapper1).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode1, 0o755);
 
-        // Case 2: Native executable binary directly in extracted layout.
+        // Case 2: Native executable binary directly in extracted layout (official M3+ omits M1 bounded flag).
         let dir2 = tempdir().expect("tempdir");
         let native = dir2.path().join("splash");
         fs::write(&native, b"#!/bin/sh\necho native\n").expect("write native");
@@ -267,6 +300,7 @@ mod tests {
         let content2 = fs::read_to_string(&wrapper2).expect("read native wrapper");
         assert!(content2.contains("exec "));
         assert!(content2.contains(&native.to_string_lossy().into_owned()));
+        assert!(!content2.contains("--prefill-bound-ms"));
 
         // Case 3: Empty directory returns clear error.
         let dir3 = tempdir().expect("tempdir");

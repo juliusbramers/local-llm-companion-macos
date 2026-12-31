@@ -20,7 +20,7 @@ use tracing::{debug, warn};
 
 use crate::error::{ServiceError, ServiceResult};
 
-const CONTROL_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+const CONTROL_CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CONTROL_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Boxed `Send` future alias used by [`ControlHandler`] for dyn-compatibility.

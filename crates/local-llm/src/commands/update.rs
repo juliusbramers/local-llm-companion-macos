@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use local_llm_core::{ControlRequest, ControlResponse, OMLX_V0_8_7, RuntimeState};
+use local_llm_core::{ControlRequest, ControlResponse, OMLX_V0_8_9, RuntimeState};
 use local_llm_macos::{ChipTier, probe_hardware};
 use local_llm_service::control::send_control_request;
 use local_llm_service::engines::{provision_omlx, provision_splash, select_splash_runtime};
@@ -67,13 +67,13 @@ pub async fn run_update(ctx: &CommandContext, args: UpdateArgs) -> Result<()> {
 
     if include_omlx {
         let current = state.active_omlx_version.clone();
-        let update_available = current.as_deref() != Some(OMLX_V0_8_7.version);
+        let update_available = current.as_deref() != Some(OMLX_V0_8_9.version);
         checks.push(UpdateCheckResult {
             component: UpdateComponent::Omlx,
             current,
-            latest: OMLX_V0_8_7.version.to_string(),
+            latest: OMLX_V0_8_9.version.to_string(),
             update_available,
-            download_url: OMLX_V0_8_7.url.to_string(),
+            download_url: OMLX_V0_8_9.url.to_string(),
         });
     }
 
@@ -91,7 +91,7 @@ pub async fn run_update(ctx: &CommandContext, args: UpdateArgs) -> Result<()> {
 
     let mut applied = Vec::new();
     if !args.check {
-        if include_omlx && state.active_omlx_version.as_deref() != Some(OMLX_V0_8_7.version) {
+        if include_omlx && state.active_omlx_version.as_deref() != Some(OMLX_V0_8_9.version) {
             let msg = update_omlx_transactional(ctx).await?;
             applied.push(msg);
         }
@@ -138,13 +138,13 @@ async fn update_omlx_transactional(ctx: &CommandContext) -> Result<String> {
     let state_path = ctx.paths.state_file();
     let initial = RuntimeState::load(&state_path)?;
     let from_ver = initial.active_omlx_version.clone();
-    let to_ver = OMLX_V0_8_7.version;
+    let to_ver = OMLX_V0_8_9.version;
 
     UpdateManager::begin_journal(&ctx.paths, UpdateComponent::Omlx, from_ver.clone(), to_ver)?;
 
     let (pb, cb) =
-        ui::create_download_progress(&format!("oMLX v{to_ver}"), OMLX_V0_8_7.size_bytes, ctx.json);
-    let provision_res = provision_omlx(&ctx.paths, &OMLX_V0_8_7, Some(cb)).await;
+        ui::create_download_progress(&format!("oMLX v{to_ver}"), OMLX_V0_8_9.size_bytes, ctx.json);
+    let provision_res = provision_omlx(&ctx.paths, &OMLX_V0_8_9, Some(cb)).await;
     pb.finish_and_clear();
 
     if let Err(err) = provision_res {

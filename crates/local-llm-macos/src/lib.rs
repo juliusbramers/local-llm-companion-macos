@@ -16,7 +16,7 @@ pub use launchd::{
     LaunchAgentConfig, bootout, bootstrap, install_plist, is_loaded, kickstart, render_plist,
     uninstall_plist, user_gui_domain,
 };
-pub use memory::{MemoryPressure, MemorySnapshot, snapshot_memory};
+pub use memory::{MemoryPressure, MemorySnapshot, SwapoutDeltaTracker, snapshot_memory};
 pub use power::SleepAssertion;
 pub use verify::{
     CodeSignInfo, extract_dmg_bundle, parse_codesign_output, verify_app_bundle_signature,

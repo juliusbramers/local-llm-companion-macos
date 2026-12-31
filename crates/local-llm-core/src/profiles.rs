@@ -25,9 +25,9 @@ pub fn builtin_profiles() -> Vec<ModelProfile> {
     vec![
         ModelProfile {
             name: "qwen4-daily".to_string(),
-            description: "Default 32 GB M1 Max Qwen 4 profile on native oMLX with PLE SSD offload and 70% expert residency".to_string(),
+            description: "Default 32 GB M1/M2 Max daily personal-assistant profile (Qwen 4 oQ3h, 65K ctx, 100% experts, SSD prefix cache)".to_string(),
             builtin: true,
-            model_alias: Some("qwen4-4bit".to_string()),
+            model_alias: Some("qwen4-oq3h".to_string()),
             settings: ModelSettings {
                 engine: EngineKind::Omlx,
                 context_length: 65_536,
@@ -35,23 +35,103 @@ pub fn builtin_profiles() -> Vec<ModelProfile> {
                 kv_scheme: KvScheme::Affine8,
                 memory_guard: MemoryGuard::Balanced,
                 memory_guard_gb: None,
+                ple_offload: PleOffloadMode::Auto,
+                expert_residency_pct: Some(100),
+                hot_cache_mb: 512,
+                ssd_prefix_cache: true,
+                prefill_step_size: None,
+                thinking: ThinkingMode::Auto,
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: Some(20),
+                presence_penalty: Some(0.0),
+                draft_model: None,
+                trust_remote_code: true,
+            },
+        },
+        ModelProfile {
+            name: "qwen4-long-32g".to_string(),
+            description: "Extended 114K context 32 GB M1/M2 Max profile (100% experts, PLE on SSD, prefill_step_size 512, thinking off)".to_string(),
+            builtin: true,
+            model_alias: Some("qwen4-oq3h".to_string()),
+            settings: ModelSettings {
+                engine: EngineKind::Omlx,
+                context_length: 114_688,
+                max_tokens: 8_192,
+                kv_scheme: KvScheme::Affine8,
+                memory_guard: MemoryGuard::Safe,
+                memory_guard_gb: None,
                 ple_offload: PleOffloadMode::On,
-                expert_residency_pct: Some(70),
-                hot_cache_mb: 1_024,
+                expert_residency_pct: Some(100),
+                hot_cache_mb: 256,
+                ssd_prefix_cache: true,
+                prefill_step_size: Some(512),
                 thinking: ThinkingMode::Off,
                 temperature: 0.7,
                 top_p: 0.8,
                 top_k: Some(20),
                 presence_penalty: None,
                 draft_model: None,
-                trust_remote_code: false,
+                trust_remote_code: true,
+            },
+        },
+        ModelProfile {
+            name: "qwen4-128k-32g".to_string(),
+            description: "Validated 131K upper-ceiling 32 GB profile (100% experts, 0 MB RAM hot cache + SSD prefix cache, safe guard)".to_string(),
+            builtin: true,
+            model_alias: Some("qwen4-oq3h".to_string()),
+            settings: ModelSettings {
+                engine: EngineKind::Omlx,
+                context_length: 131_072,
+                max_tokens: 8_192,
+                kv_scheme: KvScheme::Affine8,
+                memory_guard: MemoryGuard::Safe,
+                memory_guard_gb: None,
+                ple_offload: PleOffloadMode::On,
+                expert_residency_pct: Some(100),
+                hot_cache_mb: 0,
+                ssd_prefix_cache: true,
+                prefill_step_size: Some(512),
+                thinking: ThinkingMode::Off,
+                temperature: 0.7,
+                top_p: 0.8,
+                top_k: Some(20),
+                presence_penalty: None,
+                draft_model: None,
+                trust_remote_code: true,
+            },
+        },
+        ModelProfile {
+            name: "qwen4-128k-64g".to_string(),
+            description: "Standard 64 GB M1/M2 Max 131K daily profile (Qwen 4 oQ4h, 100% experts, 1024 MB hot cache + SSD cache)".to_string(),
+            builtin: true,
+            model_alias: Some("qwen4-oq4h".to_string()),
+            settings: ModelSettings {
+                engine: EngineKind::Omlx,
+                context_length: 131_072,
+                max_tokens: 8_192,
+                kv_scheme: KvScheme::Affine8,
+                memory_guard: MemoryGuard::Balanced,
+                memory_guard_gb: None,
+                ple_offload: PleOffloadMode::Auto,
+                expert_residency_pct: Some(100),
+                hot_cache_mb: 1_024,
+                ssd_prefix_cache: true,
+                prefill_step_size: None,
+                thinking: ThinkingMode::Auto,
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: Some(20),
+                presence_penalty: Some(0.0),
+                draft_model: None,
+                trust_remote_code: true,
             },
         },
         ModelProfile {
             name: "qwen4-fast".to_string(),
-            description: "Opt-in high-speed Qwen 4 profile via Splash / splash-m1 with DFlash2 speculative decoding".to_string(),
+            description: "High-speed Qwen 4 GGUF profile via Splash / splash-m1 with int8 KV and DFlash2 speculative decoding".to_string(),
             builtin: true,
-            model_alias: Some("qwen4-4bit".to_string()),
+            model_alias: Some("qwen4-gguf-iq3-v35".to_string()),
             settings: ModelSettings {
                 engine: EngineKind::Splash,
                 context_length: 65_536,
@@ -61,7 +141,9 @@ pub fn builtin_profiles() -> Vec<ModelProfile> {
                 memory_guard_gb: Some(22.0),
                 ple_offload: PleOffloadMode::Auto,
                 expert_residency_pct: None,
-                hot_cache_mb: 1_024,
+                hot_cache_mb: 512,
+                ssd_prefix_cache: true,
+                prefill_step_size: None,
                 thinking: ThinkingMode::Off,
                 temperature: 0.7,
                 top_p: 0.8,
@@ -72,32 +154,8 @@ pub fn builtin_profiles() -> Vec<ModelProfile> {
             },
         },
         ModelProfile {
-            name: "qwen4-long".to_string(),
-            description: "Extended 98K context Qwen 4 profile on native oMLX with 65% expert residency".to_string(),
-            builtin: true,
-            model_alias: Some("qwen4-3bit".to_string()),
-            settings: ModelSettings {
-                engine: EngineKind::Omlx,
-                context_length: 98_304,
-                max_tokens: 8_192,
-                kv_scheme: KvScheme::Affine8,
-                memory_guard: MemoryGuard::Balanced,
-                memory_guard_gb: None,
-                ple_offload: PleOffloadMode::On,
-                expert_residency_pct: Some(65),
-                hot_cache_mb: 1_024,
-                thinking: ThinkingMode::Auto,
-                temperature: 1.0,
-                top_p: 0.95,
-                top_k: Some(20),
-                presence_penalty: None,
-                draft_model: None,
-                trust_remote_code: false,
-            },
-        },
-        ModelProfile {
             name: "qwen36-safe".to_string(),
-            description: "Zero-offload 32 GB fallback profile using Qwen3.6-35B-A3B-4bit-DWQ".to_string(),
+            description: "Zero-offload 32 GB fallback profile using Qwen3.6-35B-A3B-4bit-DWQ (zero PLE)".to_string(),
             builtin: true,
             model_alias: Some("qwen36-35b".to_string()),
             settings: ModelSettings {
@@ -109,7 +167,61 @@ pub fn builtin_profiles() -> Vec<ModelProfile> {
                 memory_guard_gb: None,
                 ple_offload: PleOffloadMode::Off,
                 expert_residency_pct: Some(100),
+                hot_cache_mb: 512,
+                ssd_prefix_cache: true,
+                prefill_step_size: None,
+                thinking: ThinkingMode::Off,
+                temperature: 0.7,
+                top_p: 0.8,
+                top_k: Some(20),
+                presence_penalty: None,
+                draft_model: None,
+                trust_remote_code: false,
+            },
+        },
+        ModelProfile {
+            name: "mistral5-nano-64g".to_string(),
+            description: "64 GB daily assistant profile using Mistral 5 Nano Preview (95B/6.7B MoE) on native oMLX 0.8.9".to_string(),
+            builtin: true,
+            model_alias: Some("mistral5-nano-oq3e".to_string()),
+            settings: ModelSettings {
+                engine: EngineKind::Omlx,
+                context_length: 65_536,
+                max_tokens: 8_192,
+                kv_scheme: KvScheme::Bf16,
+                memory_guard: MemoryGuard::Balanced,
+                memory_guard_gb: None,
+                ple_offload: PleOffloadMode::Off,
+                expert_residency_pct: Some(100),
                 hot_cache_mb: 1_024,
+                ssd_prefix_cache: true,
+                prefill_step_size: None,
+                thinking: ThinkingMode::Auto,
+                temperature: 0.7,
+                top_p: 0.95,
+                top_k: None,
+                presence_penalty: None,
+                draft_model: None,
+                trust_remote_code: false,
+            },
+        },
+        ModelProfile {
+            name: "muse-daily".to_string(),
+            description: "Fast Apache-2.0 daily assistant profile using Muse Glimmer 1.5 30B GGUF on Splash".to_string(),
+            builtin: true,
+            model_alias: Some("muse-glimmer-1.5-30b".to_string()),
+            settings: ModelSettings {
+                engine: EngineKind::Splash,
+                context_length: 65_536,
+                max_tokens: 8_192,
+                kv_scheme: KvScheme::Int8,
+                memory_guard: MemoryGuard::Balanced,
+                memory_guard_gb: None,
+                ple_offload: PleOffloadMode::Off,
+                expert_residency_pct: None,
+                hot_cache_mb: 512,
+                ssd_prefix_cache: true,
+                prefill_step_size: None,
                 thinking: ThinkingMode::Off,
                 temperature: 0.7,
                 top_p: 0.8,
@@ -244,11 +356,19 @@ mod tests {
     #[test]
     fn builtin_profiles_are_all_valid() {
         let profiles = builtin_profiles();
-        assert_eq!(profiles.len(), 4);
+        assert_eq!(profiles.len(), 8);
         for p in &profiles {
             p.settings
                 .validate()
                 .unwrap_or_else(|e| panic!("builtin profile {} invalid: {e}", p.name));
+            // Verify no built-in profile defaults to partial MoE expert offload.
+            if let Some(pct) = p.settings.expert_residency_pct {
+                assert_eq!(
+                    pct, 100,
+                    "builtin profile {} must keep 100% expert residency",
+                    p.name
+                );
+            }
         }
 
         let fast = profiles
@@ -260,6 +380,21 @@ mod tests {
             fast.settings.draft_model.as_deref(),
             Some(DFLASH2_QWEN4_DRAFT)
         );
+
+        let long32 = profiles
+            .iter()
+            .find(|p| p.name == "qwen4-long-32g")
+            .expect("qwen4-long-32g");
+        assert_eq!(long32.settings.context_length, 114_688);
+        assert_eq!(long32.settings.prefill_step_size, Some(512));
+
+        let ctx128 = profiles
+            .iter()
+            .find(|p| p.name == "qwen4-128k-32g")
+            .expect("qwen4-128k-32g");
+        assert_eq!(ctx128.settings.context_length, 131_072);
+        assert_eq!(ctx128.settings.hot_cache_mb, 0);
+        assert!(ctx128.settings.ssd_prefix_cache);
     }
 
     #[test]
@@ -268,7 +403,7 @@ mod tests {
         let path = dir.path().join("profiles.json");
 
         let mut store = ProfileStore::load(&path).expect("load empty");
-        assert_eq!(store.list().len(), 4);
+        assert_eq!(store.list().len(), 8);
 
         // Cannot delete untouched built-in profile.
         assert!(store.delete("qwen4-daily").is_err());
@@ -300,12 +435,12 @@ mod tests {
             },
         };
         store.save(custom).expect("save custom");
-        assert_eq!(store.list().len(), 5);
+        assert_eq!(store.list().len(), 9);
 
         // Persist and reload.
         store.save_to_disk(&path).expect("save disk");
         let mut reloaded = ProfileStore::load(&path).expect("reload");
-        assert_eq!(reloaded.list().len(), 5);
+        assert_eq!(reloaded.list().len(), 9);
         assert_eq!(
             reloaded
                 .get("coding-max")

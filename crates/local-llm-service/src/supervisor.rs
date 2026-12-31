@@ -765,6 +765,7 @@ mod tests {
             max_queued_requests: 1,
             prefill_timeout_secs: 30,
             stream_idle_timeout_secs: 30,
+            queue_wait_timeout_secs: 30,
             prevent_sleep: false,
         };
         let gw_state = Arc::new(GatewayState::new(auth, gw_cfg).expect("gw state"));

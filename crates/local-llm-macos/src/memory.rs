@@ -10,6 +10,33 @@ pub enum MemoryPressure {
     Normal,
     Warning,
     Critical,
+    Unavailable,
+}
+
+/// Tracks per-interval `swapouts` page deltas multiplied by the live host page size.
+#[derive(Debug, Default, Clone)]
+pub struct SwapoutDeltaTracker {
+    last_swapouts: Option<u64>,
+}
+
+impl SwapoutDeltaTracker {
+    pub const fn new() -> Self {
+        Self {
+            last_swapouts: None,
+        }
+    }
+
+    /// Records a [`MemorySnapshot`] and returns the bytes swapped out since the previous sample.
+    ///
+    /// Returns `0` on the first sample or if the kernel counter resets.
+    pub fn observe(&mut self, snapshot: &MemorySnapshot) -> u64 {
+        let delta_pages = match self.last_swapouts {
+            Some(prev) => snapshot.swapouts_total.saturating_sub(prev),
+            None => 0,
+        };
+        self.last_swapouts = Some(snapshot.swapouts_total);
+        delta_pages.saturating_mul(snapshot.page_size)
+    }
 }
 
 /// Point-in-time snapshot of macOS Mach VM statistics, swap usage, and pressure.
@@ -154,7 +181,7 @@ fn query_swap_usage() -> Result<XswUsage, MacOsError> {
 
 fn query_memory_pressure() -> MemoryPressure {
     let Ok(c_name) = CString::new("kern.memorystatus_vm_pressure_level") else {
-        return MemoryPressure::Normal;
+        return MemoryPressure::Unavailable;
     };
     let mut level: i32 = 0;
     let mut len: libc::size_t = std::mem::size_of::<i32>();
@@ -170,7 +197,7 @@ fn query_memory_pressure() -> MemoryPressure {
         )
     };
     if rc != 0 {
-        return MemoryPressure::Normal;
+        return MemoryPressure::Unavailable;
     }
 
     pressure_from_level(level)
@@ -193,6 +220,30 @@ mod tests {
         assert_eq!(pressure_from_level(1), MemoryPressure::Normal);
         assert_eq!(pressure_from_level(2), MemoryPressure::Warning);
         assert_eq!(pressure_from_level(4), MemoryPressure::Critical);
+    }
+
+    #[test]
+    fn swapout_delta_tracker_computes_bytes_and_handles_reset() {
+        let mut tracker = SwapoutDeltaTracker::new();
+        let make = |swapouts_total: u64| MemorySnapshot {
+            page_size: 16_384,
+            free_bytes: 0,
+            active_bytes: 0,
+            inactive_bytes: 0,
+            wired_bytes: 0,
+            compressed_bytes: 0,
+            swapouts_total,
+            swap_used_bytes: 0,
+            swap_total_bytes: 0,
+            pressure: MemoryPressure::Normal,
+        };
+
+        assert_eq!(tracker.observe(&make(100)), 0);
+        assert_eq!(tracker.observe(&make(110)), 10 * 16_384);
+        assert_eq!(tracker.observe(&make(110)), 0);
+        // Counter decrease/reset saturates to 0.
+        assert_eq!(tracker.observe(&make(50)), 0);
+        assert_eq!(tracker.observe(&make(55)), 5 * 16_384);
     }
 
     #[test]

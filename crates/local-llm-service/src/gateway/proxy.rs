@@ -50,6 +50,7 @@ pub struct GatewayConfig {
     pub max_queued_requests: usize,
     pub prefill_timeout_secs: u64,
     pub stream_idle_timeout_secs: u64,
+    pub queue_wait_timeout_secs: u64,
     pub prevent_sleep: bool,
 }
 
@@ -539,8 +540,9 @@ async fn proxy_inference_request(
     }
 
     let prefill_budget = Duration::from_secs(cfg.prefill_timeout_secs.max(1));
+    let prefill_deadline = tokio::time::Instant::now() + prefill_budget;
     let send_result =
-        tokio::time::timeout(prefill_budget, req_builder.body(outbound_body).send()).await;
+        tokio::time::timeout_at(prefill_deadline, req_builder.body(outbound_body).send()).await;
 
     let upstream_resp = match send_result {
         Ok(Ok(resp)) => resp,
@@ -586,8 +588,18 @@ async fn proxy_inference_request(
         }
     }
 
+    let is_sse = response_headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
     let idle_timeout = Duration::from_secs(cfg.stream_idle_timeout_secs.max(1));
-    let stream = IdleTimeoutStream::new(upstream_resp.bytes_stream(), idle_timeout, active_guard);
+    let stream = PhaseAwareTimeoutStream::new(
+        upstream_resp.bytes_stream(),
+        prefill_deadline,
+        idle_timeout,
+        is_sse,
+        active_guard,
+    );
 
     log_request(route, status, Some(&key_id), started);
 
@@ -755,12 +767,17 @@ async fn acquire_concurrency_slot(
                 counter: Arc::clone(&state.queued_requests),
             };
 
-            state
-                .semaphore
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| service_unavailable_response("gateway concurrency limiter closed"))?
+            let queue_timeout = Duration::from_secs(cfg.queue_wait_timeout_secs.max(1));
+            match tokio::time::timeout(queue_timeout, state.semaphore.clone().acquire_owned()).await
+            {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => {
+                    return Err(service_unavailable_response(
+                        "gateway concurrency limiter closed",
+                    ));
+                }
+                Err(_) => return Err(rate_limited_response()),
+            }
         }
         Err(TryAcquireError::Closed) => {
             return Err(service_unavailable_response(
@@ -790,29 +807,78 @@ async fn acquire_concurrency_slot(
     })
 }
 
-/// Wraps an upstream `reqwest` byte stream with a per-chunk idle timeout and
-/// RAII request guard. Dropping this stream (e.g., when a downstream client
-/// disconnects) immediately drops the upstream stream and releases the active
-/// concurrency slot and sleep assertion.
-struct IdleTimeoutStream<S> {
+/// Wraps an upstream `reqwest` byte stream with two-phase timeout tracking and an
+/// RAII request guard.
+///
+/// - **Phase A (Prefill / First Substantive Token):** waits up to `prefill_deadline`
+///   without resetting on SSE keepalive comment lines (`: ...`), so early-header
+///   long prefills (e.g., 11-min cold 128K prefill with 10 s keepalives) do not trip
+///   the shorter decode idle timer, while a hung keepalive-only stream still times out.
+/// - **Phase B (Active Decode):** once the first substantive data frame arrives,
+///   enforces a per-chunk `idle_timeout`.
+///
+/// Dropping this stream (e.g., when a downstream client disconnects) immediately
+/// drops the upstream stream and releases the active concurrency slot and sleep assertion.
+struct PhaseAwareTimeoutStream<S> {
     inner: Pin<Box<S>>,
     idle_timeout: Duration,
     sleep: Pin<Box<Sleep>>,
+    is_sse: bool,
+    substantive_seen: bool,
+    at_line_start: bool,
+    in_comment_line: bool,
     _guard: ActiveRequestGuard,
 }
 
-impl<S> IdleTimeoutStream<S> {
-    fn new(inner: S, idle_timeout: Duration, guard: ActiveRequestGuard) -> Self {
+impl<S> PhaseAwareTimeoutStream<S> {
+    fn new(
+        inner: S,
+        prefill_deadline: tokio::time::Instant,
+        idle_timeout: Duration,
+        is_sse: bool,
+        guard: ActiveRequestGuard,
+    ) -> Self {
         Self {
             inner: Box::pin(inner),
             idle_timeout,
-            sleep: Box::pin(tokio::time::sleep(idle_timeout)),
+            sleep: Box::pin(tokio::time::sleep_until(prefill_deadline)),
+            is_sse,
+            substantive_seen: false,
+            at_line_start: true,
+            in_comment_line: false,
             _guard: guard,
         }
     }
+
+    fn scan_for_substantive(&mut self, chunk: &[u8]) -> bool {
+        if !self.is_sse {
+            return !chunk.is_empty();
+        }
+        for &b in chunk {
+            match b {
+                b'\n' => {
+                    self.at_line_start = true;
+                    self.in_comment_line = false;
+                }
+                b'\r' => {}
+                b':' if self.at_line_start => {
+                    self.at_line_start = false;
+                    self.in_comment_line = true;
+                }
+                b' ' | b'\t' if self.at_line_start => {}
+                _ => {
+                    self.at_line_start = false;
+                    if !self.in_comment_line {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
-impl<S> Stream for IdleTimeoutStream<S>
+impl<S> Stream for PhaseAwareTimeoutStream<S>
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
 {
@@ -822,19 +888,28 @@ where
         let this = self.get_mut();
         match this.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
-                this.sleep
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + this.idle_timeout);
+                if !this.substantive_seen && this.scan_for_substantive(&chunk) {
+                    this.substantive_seen = true;
+                    this.sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + this.idle_timeout);
+                } else if this.substantive_seen {
+                    this.sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + this.idle_timeout);
+                }
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(io::Error::other(err)))),
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => {
                 if this.sleep.as_mut().poll(cx).is_ready() {
-                    Poll::Ready(Some(Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "upstream stream idle timeout exceeded",
-                    ))))
+                    let msg = if this.substantive_seen {
+                        "upstream stream idle timeout exceeded"
+                    } else {
+                        "upstream prefill timeout exceeded before first substantive token"
+                    };
+                    Poll::Ready(Some(Err(io::Error::new(io::ErrorKind::TimedOut, msg))))
                 } else {
                     Poll::Pending
                 }
@@ -865,6 +940,7 @@ mod tests {
             max_queued_requests: 1,
             prefill_timeout_secs: 30,
             stream_idle_timeout_secs: 30,
+            queue_wait_timeout_secs: 30,
             prevent_sleep: false,
         }
     }
@@ -1230,5 +1306,143 @@ mod tests {
         release.notify_one();
         let resp1 = handle1.await.expect("join");
         assert_eq!(resp1.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn sse_keepalives_do_not_trip_idle_timeout_during_prefill_and_still_bound_hangs() {
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
+                tokio::spawn(async move {
+                    // Emit SSE keepalive comments for longer than stream_idle_timeout (1s)
+                    // before sending the first substantive token (within prefill_timeout 4s).
+                    for _ in 0..4 {
+                        let _ = tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await;
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                    let _ = tx
+                        .send(Ok(Bytes::from_static(b"data: {\"delta\":\"ok\"}\n\n")))
+                        .await;
+                });
+                struct ChannelStream(mpsc::Receiver<Result<Bytes, io::Error>>);
+                impl Stream for ChannelStream {
+                    type Item = Result<Bytes, io::Error>;
+                    fn poll_next(
+                        mut self: Pin<&mut Self>,
+                        cx: &mut Context<'_>,
+                    ) -> Poll<Option<Self::Item>> {
+                        self.0.poll_recv(cx)
+                    }
+                }
+                let mut resp = Response::new(Body::from_stream(ChannelStream(rx)));
+                resp.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+                resp
+            }),
+        );
+        let upstream_url = spawn_router(upstream).await;
+
+        let (raw_key, store) = generate_api_key();
+        let auth = ActiveKeyState::from_store(Some(&store)).expect("auth");
+        let mut cfg = test_gateway_config(upstream_url);
+        cfg.prefill_timeout_secs = 4;
+        cfg.stream_idle_timeout_secs = 1;
+        let state = Arc::new(GatewayState::new(auth, cfg).expect("state"));
+        let gateway_url = spawn_router(build_gateway_router(Arc::clone(&state))).await;
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        let resp = client
+            .post(format!("{gateway_url}/v1/chat/completions"))
+            .header(AUTHORIZATION, format!("Bearer {raw_key}"))
+            .json(&json!({
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true
+            }))
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let full = resp.text().await.expect("full body");
+        assert!(full.contains(": keepalive"));
+        assert!(full.contains("data: {\"delta\":\"ok\"}"));
+    }
+
+    #[tokio::test]
+    async fn queue_wait_timeout_returns_429() {
+        let release = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+        let rel_clone = Arc::clone(&release);
+        let ent_clone = Arc::clone(&entered);
+
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let rel = Arc::clone(&rel_clone);
+                let ent = Arc::clone(&ent_clone);
+                async move {
+                    ent.notify_one();
+                    rel.notified().await;
+                    Json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                }
+            }),
+        );
+        let upstream_url = spawn_router(upstream).await;
+
+        let (raw_key, store) = generate_api_key();
+        let auth = ActiveKeyState::from_store(Some(&store)).expect("auth");
+        let mut cfg = test_gateway_config(upstream_url);
+        cfg.max_concurrent_requests = 1;
+        cfg.max_queued_requests = 1;
+        cfg.queue_wait_timeout_secs = 1;
+
+        let state = Arc::new(GatewayState::new(auth, cfg).expect("state"));
+        let gateway_url = spawn_router(build_gateway_router(Arc::clone(&state))).await;
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        let req1_client = client.clone();
+        let req1_url = format!("{gateway_url}/v1/chat/completions");
+        let req1_key = raw_key.clone();
+        let handle1 = tokio::spawn(async move {
+            req1_client
+                .post(req1_url)
+                .header(AUTHORIZATION, format!("Bearer {req1_key}"))
+                .json(&json!({
+                    "model": "qwen4-35b-a3b",
+                    "messages": [{"role": "user", "content": "1"}]
+                }))
+                .send()
+                .await
+                .expect("req1")
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("req1 entered");
+
+        let resp2 = client
+            .post(format!("{gateway_url}/v1/chat/completions"))
+            .header(AUTHORIZATION, format!("Bearer {raw_key}"))
+            .json(&json!({
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "2"}]
+            }))
+            .send()
+            .await
+            .expect("req2");
+        assert_eq!(resp2.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp2.headers().contains_key(RETRY_AFTER));
+
+        release.notify_one();
+        let _ = handle1.await.expect("join");
     }
 }

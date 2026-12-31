@@ -17,44 +17,44 @@ pub struct PinnedRuntime {
     pub codesign_team_id: Option<&'static str>,
 }
 
-/// Pinned oMLX v0.8.7 notarized macOS 26/27 DMG.
-pub const OMLX_V0_8_7: PinnedRuntime = PinnedRuntime {
+/// Pinned oMLX v0.8.9 notarized macOS 26/27 DMG.
+pub const OMLX_V0_8_9: PinnedRuntime = PinnedRuntime {
     component: "omlx",
     variant: "official",
-    version: "0.8.7",
-    commit: Some("70b48f6"),
-    filename: "oMLX-0.8.7-macos26-27.dmg",
-    url: "https://github.com/jundot/omlx/releases/download/v0.8.7/oMLX-0.8.7-macos26-27.dmg",
-    size_bytes: 405_687_208,
-    sha256: "61cf3c0fceaf49dd9e0c212b01eec222296379a932f7f8014a0f96d7fa3d6131",
+    version: "0.8.9",
+    commit: Some("7053ba8ec993"),
+    filename: "oMLX-0.8.9-macos26-27.dmg",
+    url: "https://github.com/jundot/omlx/releases/download/v0.8.9/oMLX-0.8.9-macos26-27.dmg",
+    size_bytes: 405_651_272,
+    sha256: "a8d48a76ebf0253cea0bbca61ebe8d3c39af0c19877b63ffca7676080a6264f9",
     codesign_identifier: Some("app.omlx"),
     codesign_team_id: Some("PSK5Q5T46L"),
 };
 
-/// Pinned official `incoai/splash` v1.9.0 for Apple M3+ (Apple9+ GPU family).
-pub const SPLASH_OFFICIAL_V1_9_0: PinnedRuntime = PinnedRuntime {
+/// Pinned official `incoai/splash` v1.9.3 for Apple M3+ (Apple9+ GPU family).
+pub const SPLASH_OFFICIAL_V1_9_3: PinnedRuntime = PinnedRuntime {
     component: "splash",
     variant: "official",
-    version: "1.9.0",
-    commit: None,
-    filename: "splash-1.9.0-arm64-macos26.tar.gz",
-    url: "https://github.com/incoai/splash/releases/download/v1.9.0/splash-1.9.0-arm64-macos26.tar.gz",
-    size_bytes: 125_667_850,
-    sha256: "96a41123b4618e9023dbea8360a407200884be4b99f16c18652344a395a8bfe3",
+    version: "1.9.3",
+    commit: Some("0f6074d4fb75"),
+    filename: "splash-1.9.3-arm64-macos26.tar.gz",
+    url: "https://github.com/incoai/splash/releases/download/v1.9.3/splash-1.9.3-arm64-macos26.tar.gz",
+    size_bytes: 130_530_151,
+    sha256: "d6af21edb269290b286c270b1e5f9e866561f49c56eb65f7e15e3ed6d1b19756",
     codesign_identifier: None,
     codesign_team_id: None,
 };
 
-/// Pinned `paperniuk/splash` v1.8.2-m1.1 for Apple M1/M2 (Apple7/8 GPU family).
-pub const SPLASH_M1_V1_8_2_M1_1: PinnedRuntime = PinnedRuntime {
+/// Pinned `paperniuk/splash` v1.9.3-m1 for Apple M1/M2 (Apple7/8 GPU family).
+pub const SPLASH_M1_V1_9_3_M1: PinnedRuntime = PinnedRuntime {
     component: "splash",
     variant: "m1",
-    version: "1.8.2-m1.1",
-    commit: None,
-    filename: "splash-1.8.2-m1.1-arm64-macos26.tar.gz",
-    url: "https://github.com/paperniuk/splash/releases/download/v1.8.2-m1.1/splash-1.8.2-m1.1-arm64-macos26.tar.gz",
-    size_bytes: 155_069_137,
-    sha256: "702a040f9ca62fa7dfd66d01113c80a29f4306a4635b8d4543f91a93217c1580",
+    version: "1.9.3-m1",
+    commit: Some("1e1763b1e40f"),
+    filename: "splash-1.9.3-m1-arm64-macos26.tar.gz",
+    url: "https://github.com/paperniuk/splash/releases/download/v1.9.3-m1/splash-1.9.3-m1-arm64-macos26.tar.gz",
+    size_bytes: 143_975_664,
+    sha256: "4d994c86bee07d3c5ab2481515ad6cadb92d50bb63c21f5c4e3400c6a68b54e4",
     codesign_identifier: None,
     codesign_team_id: None,
 };
@@ -403,24 +403,24 @@ mod tests {
 
     #[test]
     fn pinned_runtimes_match_verified_hashes() {
-        assert_eq!(OMLX_V0_8_7.size_bytes, 405_687_208);
+        assert_eq!(OMLX_V0_8_9.size_bytes, 405_651_272);
         assert_eq!(
-            OMLX_V0_8_7.sha256,
-            "61cf3c0fceaf49dd9e0c212b01eec222296379a932f7f8014a0f96d7fa3d6131"
+            OMLX_V0_8_9.sha256,
+            "a8d48a76ebf0253cea0bbca61ebe8d3c39af0c19877b63ffca7676080a6264f9"
         );
-        assert_eq!(OMLX_V0_8_7.codesign_team_id, Some("PSK5Q5T46L"));
-        assert_eq!(OMLX_V0_8_7.codesign_identifier, Some("app.omlx"));
+        assert_eq!(OMLX_V0_8_9.codesign_team_id, Some("PSK5Q5T46L"));
+        assert_eq!(OMLX_V0_8_9.codesign_identifier, Some("app.omlx"));
 
-        assert_eq!(SPLASH_OFFICIAL_V1_9_0.size_bytes, 125_667_850);
+        assert_eq!(SPLASH_OFFICIAL_V1_9_3.size_bytes, 130_530_151);
         assert_eq!(
-            SPLASH_OFFICIAL_V1_9_0.sha256,
-            "96a41123b4618e9023dbea8360a407200884be4b99f16c18652344a395a8bfe3"
+            SPLASH_OFFICIAL_V1_9_3.sha256,
+            "d6af21edb269290b286c270b1e5f9e866561f49c56eb65f7e15e3ed6d1b19756"
         );
 
-        assert_eq!(SPLASH_M1_V1_8_2_M1_1.size_bytes, 155_069_137);
+        assert_eq!(SPLASH_M1_V1_9_3_M1.size_bytes, 143_975_664);
         assert_eq!(
-            SPLASH_M1_V1_8_2_M1_1.sha256,
-            "702a040f9ca62fa7dfd66d01113c80a29f4306a4635b8d4543f91a93217c1580"
+            SPLASH_M1_V1_9_3_M1.sha256,
+            "4d994c86bee07d3c5ab2481515ad6cadb92d50bb63c21f5c4e3400c6a68b54e4"
         );
     }
 

@@ -178,6 +178,7 @@ pub async fn run(ctx: &CommandContext, args: DoctorArgs) -> Result<()> {
             MemoryPressure::Normal => "Normal",
             MemoryPressure::Warning => "Warning",
             MemoryPressure::Critical => "Critical",
+            MemoryPressure::Unavailable => "Unavailable",
         };
         table.add_row(vec![
             "Memory & Swap",

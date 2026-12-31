@@ -109,6 +109,7 @@ pub async fn run(ctx: &CommandContext) -> Result<()> {
         max_queued_requests: config.max_queued_requests,
         prefill_timeout_secs: config.prefill_timeout_secs,
         stream_idle_timeout_secs: config.stream_idle_timeout_secs,
+        queue_wait_timeout_secs: config.queue_wait_timeout_secs,
         prevent_sleep: config.prevent_sleep,
     };
     let gateway_state = Arc::new(GatewayState::new(auth_state, gateway_config)?);

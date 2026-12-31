@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use local_llm_core::{
-    Config, EngineKind, OMLX_V0_8_7, ProfileStore, RuntimeState, TransportMode, generate_api_key,
+    Config, EngineKind, OMLX_V0_8_9, ProfileStore, RuntimeState, TransportMode, generate_api_key,
     recommend_for_ram,
 };
 use local_llm_macos::{ChipTier, probe_hardware};
@@ -132,20 +132,20 @@ pub async fn run(ctx: &CommandContext, args: InitArgs) -> Result<()> {
         profile_model_alias.unwrap_or_else(|| recommended.alias.to_string())
     };
 
-    // 3. Provision private oMLX v0.8.7 (+ adaptive Splash if selected).
+    // 3. Provision private oMLX v0.8.9 (+ adaptive Splash if selected).
     let state_path = ctx.paths.state_file();
     let mut runtime_state = RuntimeState::load(&state_path)?;
 
-    if runtime_state.active_omlx_version.as_deref() != Some(OMLX_V0_8_7.version) {
+    if runtime_state.active_omlx_version.as_deref() != Some(OMLX_V0_8_9.version) {
         let (pb, cb) = ui::create_download_progress(
-            &format!("Provisioning oMLX v{}", OMLX_V0_8_7.version),
-            OMLX_V0_8_7.size_bytes,
+            &format!("Provisioning oMLX v{}", OMLX_V0_8_9.version),
+            OMLX_V0_8_9.size_bytes,
             ctx.json,
         );
-        let res = provision_omlx(&ctx.paths, &OMLX_V0_8_7, Some(cb)).await;
+        let res = provision_omlx(&ctx.paths, &OMLX_V0_8_9, Some(cb)).await;
         pb.finish_and_clear();
         res.context("failed to provision oMLX runtime")?;
-        runtime_state.active_omlx_version = Some(OMLX_V0_8_7.version.to_string());
+        runtime_state.active_omlx_version = Some(OMLX_V0_8_9.version.to_string());
         runtime_state.save(&state_path)?;
     }
 
@@ -315,7 +315,7 @@ pub async fn run(ctx: &CommandContext, args: InitArgs) -> Result<()> {
             base_url,
             key_id: auth_store.key_id,
             api_key: raw_key,
-            omlx_version: OMLX_V0_8_7.version.to_string(),
+            omlx_version: OMLX_V0_8_9.version.to_string(),
             splash_version: splash_version_installed,
             service_started,
         });

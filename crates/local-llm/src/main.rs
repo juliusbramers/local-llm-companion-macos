@@ -444,7 +444,7 @@ mod tests {
 
         let after_use = Config::load_or_default(&paths.config_file()).expect("load cfg after use");
         assert_eq!(after_use.active_profile.as_deref(), Some("qwen4-daily"));
-        assert_eq!(after_use.active_model.as_deref(), Some("qwen4-4bit"));
+        assert_eq!(after_use.active_model.as_deref(), Some("qwen4-oq3h"));
 
         let cli_prof_del = Cli::try_parse_from([
             "local-llm",

@@ -13,6 +13,20 @@ use crate::downloads::download_file_resumable;
 use crate::engines::splash::extract_tar_gz_safe;
 use crate::error::{ServiceError, ServiceResult};
 
+/// Returns `true` only if `tag` represents a stable release (not marked prerelease
+/// and containing no `.dev`, `-dev`, `rc`, `alpha`, `beta`, `nightly`, or `canary` markers).
+pub fn is_stable_release_tag(tag: &str, prerelease: bool) -> bool {
+    if prerelease {
+        return false;
+    }
+    let lower = tag.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const UNSTABLE_MARKERS: &[&str] = &[".dev", "-dev", "rc", "alpha", "beta", "nightly", "canary"];
+    !UNSTABLE_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
 /// Independently updatable component managed by `local-llm`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -345,6 +359,25 @@ mod tests {
         );
         paths.ensure_dirs().expect("ensure_dirs");
         paths
+    }
+
+    #[test]
+    fn stable_release_tag_filter_rejects_dev_and_prerelease_tags() {
+        assert!(is_stable_release_tag("v0.8.9", false));
+        assert!(is_stable_release_tag("0.8.9", false));
+        assert!(is_stable_release_tag("v1.9.3", false));
+        assert!(is_stable_release_tag("v1.9.3-m1", false));
+
+        // GitHub sometimes publishes `.dev` tags with `prerelease: false`.
+        assert!(!is_stable_release_tag("v0.8.10.dev1", false));
+        assert!(!is_stable_release_tag("v0.8.10-dev.2", false));
+        assert!(!is_stable_release_tag("v0.9.0-rc1", false));
+        assert!(!is_stable_release_tag("v1.0.0-alpha.1", false));
+        assert!(!is_stable_release_tag("v1.0.0-BETA2", false));
+        assert!(!is_stable_release_tag("v1.0.0-nightly", false));
+        assert!(!is_stable_release_tag("v1.0.0-canary", false));
+        assert!(!is_stable_release_tag("v0.8.9", true));
+        assert!(!is_stable_release_tag("", false));
     }
 
     #[test]

@@ -274,6 +274,7 @@ pub struct Config {
     pub max_queued_requests: usize,
     pub prefill_timeout_secs: u64,
     pub stream_idle_timeout_secs: u64,
+    pub queue_wait_timeout_secs: u64,
     pub prevent_sleep: bool,
     pub model_settings: BTreeMap<String, ModelSettings>,
 }
@@ -291,6 +292,7 @@ impl Default for Config {
             max_queued_requests: 1,
             prefill_timeout_secs: 1800,
             stream_idle_timeout_secs: 300,
+            queue_wait_timeout_secs: 300,
             prevent_sleep: true,
             model_settings: BTreeMap::new(),
         }
@@ -359,6 +361,11 @@ impl Config {
                 "stream_idle_timeout_secs must be at least 5 seconds".to_string(),
             ));
         }
+        if self.queue_wait_timeout_secs < 1 {
+            return Err(CoreError::Validation(
+                "queue_wait_timeout_secs must be at least 1 second".to_string(),
+            ));
+        }
 
         for (model_key, settings) in &self.model_settings {
             settings.validate().map_err(|err| {
@@ -368,6 +375,10 @@ impl Config {
 
         Ok(())
     }
+}
+
+const fn default_ssd_prefix_cache() -> bool {
+    true
 }
 
 /// Per-model runtime and sampling configuration.
@@ -383,6 +394,9 @@ pub struct ModelSettings {
     pub ple_offload: PleOffloadMode,
     pub expert_residency_pct: Option<u8>,
     pub hot_cache_mb: u32,
+    #[serde(default = "default_ssd_prefix_cache")]
+    pub ssd_prefix_cache: bool,
+    pub prefill_step_size: Option<u32>,
     pub thinking: ThinkingMode,
     pub temperature: f32,
     pub top_p: f32,
@@ -402,8 +416,10 @@ impl Default for ModelSettings {
             memory_guard: MemoryGuard::Balanced,
             memory_guard_gb: None,
             ple_offload: PleOffloadMode::Auto,
-            expert_residency_pct: None,
-            hot_cache_mb: 1_024,
+            expert_residency_pct: Some(100),
+            hot_cache_mb: 512,
+            ssd_prefix_cache: true,
+            prefill_step_size: None,
             thinking: ThinkingMode::Off,
             temperature: 0.7,
             top_p: 0.8,
@@ -440,6 +456,13 @@ impl ModelSettings {
             if !(1..=100).contains(&pct) {
                 return Err(CoreError::Validation(format!(
                     "expert_residency_pct ({pct}) must be within 1..=100"
+                )));
+            }
+        }
+        if let Some(step) = self.prefill_step_size {
+            if !(128..=8192).contains(&step) {
+                return Err(CoreError::Validation(format!(
+                    "prefill_step_size ({step}) must be within 128..=8192"
                 )));
             }
         }
@@ -498,7 +521,10 @@ mod tests {
         assert_eq!(settings.kv_scheme, KvScheme::Affine8);
         assert_eq!(settings.memory_guard, MemoryGuard::Balanced);
         assert_eq!(settings.ple_offload, PleOffloadMode::Auto);
-        assert_eq!(settings.hot_cache_mb, 1024);
+        assert_eq!(settings.expert_residency_pct, Some(100));
+        assert_eq!(settings.hot_cache_mb, 512);
+        assert!(settings.ssd_prefix_cache);
+        assert_eq!(settings.prefill_step_size, None);
         assert_eq!(settings.thinking, ThinkingMode::Off);
         settings.validate().expect("default settings valid");
     }
@@ -547,6 +573,24 @@ mod tests {
             ..ModelSettings::default()
         };
         assert!(s.validate().is_err());
+
+        let s = ModelSettings {
+            prefill_step_size: Some(64),
+            ..ModelSettings::default()
+        };
+        assert!(s.validate().is_err());
+
+        let s = ModelSettings {
+            prefill_step_size: Some(16384),
+            ..ModelSettings::default()
+        };
+        assert!(s.validate().is_err());
+
+        let s = ModelSettings {
+            prefill_step_size: Some(512),
+            ..ModelSettings::default()
+        };
+        assert!(s.validate().is_ok());
     }
 
     #[test]

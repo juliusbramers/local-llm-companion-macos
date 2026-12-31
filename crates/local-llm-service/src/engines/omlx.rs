@@ -163,7 +163,7 @@ fn symlink_tree_files(src_dir: &Path, dst_dir: &Path) -> ServiceResult<()> {
     Ok(())
 }
 
-/// Renders oMLX v0.8.7 global `settings.json` (schema `"version": "1.0"`).
+/// Renders oMLX v0.8.9 global `settings.json` (schema `"version": "1.0"`).
 pub fn render_global_settings(
     config: &Config,
     settings: &ModelSettings,
@@ -184,6 +184,7 @@ pub fn render_global_settings(
     } else {
         "0".to_string()
     };
+    let cache_enabled = settings.ssd_prefix_cache || settings.hot_cache_mb > 0;
 
     json!({
         "version": "1.0",
@@ -205,7 +206,7 @@ pub fn render_global_settings(
         },
         "cache": {
             "hot_cache_max_size": hot_cache_max_size,
-            "enabled": settings.hot_cache_mb > 0,
+            "enabled": cache_enabled,
         },
         "auth": {
             "api_key": creds.admin_key,
@@ -273,30 +274,55 @@ pub fn render_model_settings(
         None
     };
 
-    let mut models_map = serde_json::Map::new();
-    models_map.insert(
-        alias.to_string(),
-        json!({
-            "max_context_window": settings.context_length,
-            "max_tokens": settings.max_tokens,
-            "is_pinned": true,
-            "is_default": true,
-            "trust_remote_code": settings.trust_remote_code,
-            "qwen4_ple_ssd_offload": qwen4_ple_ssd_offload,
-            "moe_expert_offload_enabled": moe_expert_offload_enabled,
-            "moe_expert_offload_resident_fraction": moe_expert_offload_resident_fraction,
-            "turboquant_kv_enabled": turboquant_kv_enabled,
-            "turboquant_kv_scheme": turboquant_kv_scheme,
-            "turboquant_kv_bits": turboquant_kv_bits,
-            "enable_thinking": enable_thinking,
-            "temperature": settings.temperature,
-            "top_p": settings.top_p,
-            "top_k": settings.top_k,
-            "presence_penalty": settings.presence_penalty,
-            "external_engine": external_engine,
-            "dflash_draft_model": dflash_draft_model,
-        }),
+    let mut model_entry = serde_json::Map::new();
+    model_entry.insert(
+        "max_context_window".to_string(),
+        json!(settings.context_length),
     );
+    model_entry.insert("max_tokens".to_string(), json!(settings.max_tokens));
+    model_entry.insert("is_pinned".to_string(), json!(true));
+    model_entry.insert("is_default".to_string(), json!(true));
+    model_entry.insert(
+        "trust_remote_code".to_string(),
+        json!(settings.trust_remote_code),
+    );
+    model_entry.insert(
+        "qwen4_ple_ssd_offload".to_string(),
+        json!(qwen4_ple_ssd_offload),
+    );
+    model_entry.insert(
+        "moe_expert_offload_enabled".to_string(),
+        json!(moe_expert_offload_enabled),
+    );
+    model_entry.insert(
+        "moe_expert_offload_resident_fraction".to_string(),
+        json!(moe_expert_offload_resident_fraction),
+    );
+    model_entry.insert(
+        "turboquant_kv_enabled".to_string(),
+        json!(turboquant_kv_enabled),
+    );
+    model_entry.insert(
+        "turboquant_kv_scheme".to_string(),
+        json!(turboquant_kv_scheme),
+    );
+    model_entry.insert("turboquant_kv_bits".to_string(), json!(turboquant_kv_bits));
+    model_entry.insert("enable_thinking".to_string(), json!(enable_thinking));
+    model_entry.insert("temperature".to_string(), json!(settings.temperature));
+    model_entry.insert("top_p".to_string(), json!(settings.top_p));
+    model_entry.insert("top_k".to_string(), json!(settings.top_k));
+    model_entry.insert(
+        "presence_penalty".to_string(),
+        json!(settings.presence_penalty),
+    );
+    model_entry.insert("external_engine".to_string(), json!(external_engine));
+    model_entry.insert("dflash_draft_model".to_string(), json!(dflash_draft_model));
+    if let Some(step_size) = settings.prefill_step_size {
+        model_entry.insert("prefill_step_size".to_string(), json!(step_size));
+    }
+
+    let mut models_map = serde_json::Map::new();
+    models_map.insert(alias.to_string(), Value::Object(model_entry));
 
     json!({
         "version": 4,
@@ -590,6 +616,26 @@ mod tests {
         assert_eq!(rendered["integrations"]["splash_activations"], "bf16");
         assert_eq!(rendered["integrations"]["splash_max_memory_gb"], 22.5);
         assert_eq!(rendered["integrations"]["splash_ane_prefill"], true);
+
+        // Decoupled SSD prefix cache: 0 MB RAM hot cache with ssd_prefix_cache = true keeps cache.enabled = true.
+        let ssd_only = ModelSettings {
+            hot_cache_mb: 0,
+            ssd_prefix_cache: true,
+            ..ModelSettings::default()
+        };
+        let rendered_ssd =
+            render_global_settings(&cfg, &ssd_only, Path::new("/tmp/active"), &creds, None);
+        assert_eq!(rendered_ssd["cache"]["hot_cache_max_size"], "0");
+        assert_eq!(rendered_ssd["cache"]["enabled"], true);
+
+        let cache_off = ModelSettings {
+            hot_cache_mb: 0,
+            ssd_prefix_cache: false,
+            ..ModelSettings::default()
+        };
+        let rendered_off =
+            render_global_settings(&cfg, &cache_off, Path::new("/tmp/active"), &creds, None);
+        assert_eq!(rendered_off["cache"]["enabled"], false);
     }
 
     #[test]
@@ -601,6 +647,7 @@ mod tests {
             kv_scheme: KvScheme::Affine8,
             ple_offload: PleOffloadMode::Auto,
             expert_residency_pct: Some(70),
+            prefill_step_size: Some(512),
             thinking: ThinkingMode::Off,
             trust_remote_code: false,
             ..ModelSettings::default()
@@ -611,6 +658,7 @@ mod tests {
         let entry = &native_json["models"]["qwen4-4bit"];
         assert_eq!(entry["max_context_window"], 65_536);
         assert_eq!(entry["max_tokens"], 8_192);
+        assert_eq!(entry["prefill_step_size"], 512);
         assert_eq!(entry["is_pinned"], true);
         assert_eq!(entry["is_default"], true);
         assert_eq!(entry["trust_remote_code"], false);

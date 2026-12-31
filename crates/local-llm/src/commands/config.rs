@@ -59,6 +59,10 @@ fn run_show(ctx: &CommandContext) -> Result<()> {
         &format!("{}s", cfg.stream_idle_timeout_secs),
     ]);
     srv_table.add_row(vec![
+        "Queue Wait Timeout",
+        &format!("{}s", cfg.queue_wait_timeout_secs),
+    ]);
+    srv_table.add_row(vec![
         "Prevent Idle Sleep",
         if cfg.prevent_sleep {
             "enabled"
@@ -93,6 +97,21 @@ fn run_show(ctx: &CommandContext) -> Result<()> {
             .unwrap_or_else(|| "auto".to_string()),
     ]);
     model_table.add_row(vec!["Hot Cache", &format!("{} MB", settings.hot_cache_mb)]);
+    model_table.add_row(vec![
+        "SSD Prefix Cache",
+        if settings.ssd_prefix_cache {
+            "enabled"
+        } else {
+            "disabled"
+        },
+    ]);
+    model_table.add_row(vec![
+        "Prefill Step Size",
+        &settings
+            .prefill_step_size
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "auto".to_string()),
+    ]);
     model_table.add_row(vec!["Thinking", settings.thinking.as_str()]);
     model_table.add_row(vec!["Temperature", &format!("{:.2}", settings.temperature)]);
     model_table.add_row(vec!["Top-P", &format!("{:.2}", settings.top_p)]);
@@ -167,6 +186,10 @@ fn run_set(ctx: &CommandContext, args: ConfigSetArgs) -> Result<()> {
         cfg.stream_idle_timeout_secs = secs;
         changed = true;
     }
+    if let Some(secs) = args.queue_wait_timeout {
+        cfg.queue_wait_timeout_secs = secs;
+        changed = true;
+    }
     if let Some(prevent) = args.prevent_sleep {
         cfg.prevent_sleep = prevent;
         changed = true;
@@ -213,6 +236,14 @@ fn run_set(ctx: &CommandContext, args: ConfigSetArgs) -> Result<()> {
     }
     if let Some(mb) = args.hot_cache_mb {
         settings.hot_cache_mb = mb;
+        model_changed = true;
+    }
+    if let Some(ssd_cache) = args.ssd_prefix_cache {
+        settings.ssd_prefix_cache = ssd_cache;
+        model_changed = true;
+    }
+    if let Some(step) = args.prefill_step_size {
+        settings.prefill_step_size = Some(step);
         model_changed = true;
     }
     if let Some(thinking) = args.thinking {
